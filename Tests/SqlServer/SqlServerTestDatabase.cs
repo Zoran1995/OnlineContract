@@ -11,12 +11,13 @@ namespace OnlineContract.Tests.SqlServer;
 /// <summary>
 /// A [Fact] that runs only when the SQL Server used by the integration tests is reachable
 /// (default: localhost with Windows authentication; override with ONLINECONTRACT_TEST_SQLSERVER).
+/// With ONLINECONTRACT_REQUIRE_SQLSERVER=true (CI) it is never skipped: the tests fail when SQL Server is unavailable.
 /// </summary>
 public sealed class SqlServerFactAttribute : FactAttribute
 {
     public SqlServerFactAttribute()
     {
-        if (!SqlServerTestDatabase.IsAvailable) Skip = SqlServerTestDatabase.UnavailableReason;
+        if (!SqlServerTestDatabase.IsRequired && !SqlServerTestDatabase.IsAvailable) Skip = SqlServerTestDatabase.UnavailableReason;
     }
 }
 
@@ -26,11 +27,27 @@ public sealed class SqlServerFactAttribute : FactAttribute
 /// </summary>
 public sealed class SqlServerTestDatabase : IAsyncLifetime
 {
-    private static readonly Lazy<string?> Unavailable = new(CheckAvailability);
+    private const string RequireVariable = "ONLINECONTRACT_REQUIRE_SQLSERVER";
+
+    private static readonly Lazy<string?> ConnectionError = new(CheckAvailability);
     private static readonly Regex GoSeparator = new(@"^\s*GO\s*(?:--.*)?$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
 
-    public static bool IsAvailable => Unavailable.Value == null;
-    public static string UnavailableReason => Unavailable.Value ?? string.Empty;
+    public static bool IsAvailable => ConnectionError.Value == null;
+    public static string UnavailableReason =>
+        IsAvailable ? string.Empty : "SQL Server for integration tests is not available: " + ConnectionError.Value;
+
+    /// <summary>
+    /// True when ONLINECONTRACT_REQUIRE_SQLSERVER has any value except "false" or "0",
+    /// so a mistyped value cannot bring back silent skipping.
+    /// </summary>
+    public static bool IsRequired
+    {
+        get
+        {
+            var value = Environment.GetEnvironmentVariable(RequireVariable)?.Trim();
+            return !string.IsNullOrEmpty(value) && value != "0" && !value.Equals("false", StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     private static string ServerConnectionString =>
         Environment.GetEnvironmentVariable("ONLINECONTRACT_TEST_SQLSERVER")
@@ -54,15 +71,30 @@ public sealed class SqlServerTestDatabase : IAsyncLifetime
         }
         catch (Exception ex)
         {
-            return "SQL Server for integration tests is not available: " + ex.Message;
+            return ex.Message;
         }
     }
 
     public async Task InitializeAsync()
     {
-        if (!IsAvailable) return;
+        if (!IsAvailable)
+        {
+            // Required tests are not skipped, so a failing class fixture fails each of them with this reason.
+            if (IsRequired) throw new InvalidOperationException(RequiredButUnavailableMessage());
+            return;
+        }
         await RunScriptFileAsync("schema.sql");
         await RunScriptFileAsync("seed.sql");
+    }
+
+    private static string RequiredButUnavailableMessage()
+    {
+        string server;
+        try { server = new SqlConnectionStringBuilder(ServerConnectionString).DataSource; }
+        catch (ArgumentException) { server = "(invalid connection string)"; }
+        return $"SQL Server is unavailable at '{server}': {ConnectionError.Value} " +
+               $"The SQL Server integration tests are required ({RequireVariable}={Environment.GetEnvironmentVariable(RequireVariable)}), " +
+               "so they fail instead of being skipped. Check the ONLINECONTRACT_TEST_SQLSERVER connection string.";
     }
 
     public async Task DisposeAsync()

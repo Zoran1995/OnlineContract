@@ -884,7 +884,7 @@ Location: `Tests/OnlineContract.Tests.csproj`
 | `WebAppFactory.cs` | Test application factory |
 | `TestDataSeeder.cs` | Test data setup |
 | `TestUsers.cs` | Creates isolated users (the SQLite test database is shared between test classes) |
-| `SqlServer/SqlServerTestDatabase.cs` | Creates a temporary database from `schema.sql` + `seed.sql` (run like `sqlcmd` without `-I`) and drops it afterwards; `[SqlServerFact]` tests are skipped when SQL Server is not reachable (default `localhost`, Windows auth; override with `ONLINECONTRACT_TEST_SQLSERVER`) |
+| `SqlServer/SqlServerTestDatabase.cs` | Creates a temporary database from `schema.sql` + `seed.sql` (run like `sqlcmd` without `-I`) and drops it afterwards; `[SqlServerFact]` tests are skipped when SQL Server is not reachable (default `localhost`, Windows auth; override with `ONLINECONTRACT_TEST_SQLSERVER`); with `ONLINECONTRACT_REQUIRE_SQLSERVER=true` (CI) they are never skipped and fail when SQL Server is unavailable |
 
 ### Running Tests
 ```bash
