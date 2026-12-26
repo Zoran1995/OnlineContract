@@ -1,4 +1,7 @@
 using System.Net;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace OnlineContract.Tests;
@@ -18,6 +21,17 @@ public class PageAccessGuardTests : IClassFixture<WebAppFactory>
         var (client, cookie) = await _factory.CreateAuthenticatedClientAsync(user, "Password1");
         if (!string.IsNullOrEmpty(cookie)) client.DefaultRequestHeaders.Add("Cookie", cookie);
         return client;
+    }
+
+    /// <summary>
+    /// True when the web root has the page that <paramref name="requestPath"/> names on Windows (case-insensitive names,
+    /// '\' as a separator) but cannot resolve the path itself, as on Linux: static files cannot serve it, so it must end in 404.
+    /// </summary>
+    private bool IsUnresolvableVariantOfExistingPage(string requestPath)
+    {
+        var webRoot = _factory.Services.GetRequiredService<IWebHostEnvironment>().WebRootFileProvider;
+        var page = "/" + requestPath.TrimStart('/', '\\').ToLowerInvariant();
+        return !webRoot.GetFileInfo(requestPath).Exists && webRoot.GetFileInfo(page).Exists;
     }
 
     [Theory]
@@ -58,6 +72,11 @@ public class PageAccessGuardTests : IClassFixture<WebAppFactory>
     {
         var client = await ClientAs("testuser");
         var resp = await client.GetAsync(path);
+        if (IsUnresolvableVariantOfExistingPage(path))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+            return;
+        }
         Assert.Equal(HttpStatusCode.Redirect, resp.StatusCode);
         Assert.Equal("/home", resp.Headers.Location!.ToString());
     }
@@ -124,9 +143,14 @@ public class PageAccessGuardTests : IClassFixture<WebAppFactory>
     [InlineData("http://localhost/%5C%5Cprocesslog.html")]
     public async Task PathVariants_ThatStaticFilesWouldServe_AreAlsoProtected(string url)
     {
-        // Static files ignore extra leading '/' or '\' characters, so the guard must resolve paths the same way.
+        // Static files ignore extra leading '/' characters (and '\' on Windows), so the guard must resolve paths the same way.
         var client = await ClientAs(null);
         var resp = await client.GetAsync(new Uri(url));
+        if (IsUnresolvableVariantOfExistingPage(PathString.FromUriComponent(new Uri(url)).Value!))
+        {
+            Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
+            return;
+        }
         Assert.Equal(HttpStatusCode.Redirect, resp.StatusCode);
         Assert.Contains("/login", resp.Headers.Location!.ToString(), StringComparison.OrdinalIgnoreCase);
     }
