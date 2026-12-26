@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using OnlineContract.Data;
 using Xunit;
@@ -193,6 +194,7 @@ public sealed class SqlServerTestDatabase : IAsyncLifetime
 public sealed class SqlServerWebAppFactory : WebApplicationFactory<OnlineContract.Controllers.Program>
 {
     private readonly string _connectionString;
+    private readonly string _productImagesPath = Path.Combine(Path.GetTempPath(), "oc-tests-product-images-" + Guid.NewGuid().ToString("N"));
 
     public SqlServerWebAppFactory(string connectionString)
     {
@@ -202,6 +204,9 @@ public sealed class SqlServerWebAppFactory : WebApplicationFactory<OnlineContrac
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         builder.UseSetting(Microsoft.AspNetCore.Hosting.WebHostDefaults.EnvironmentKey, "Testing");
+        // Same reason as in WebAppFactory: keep the product image folder out of the working directory.
+        builder.ConfigureAppConfiguration((_, config) =>
+            config.AddInMemoryCollection(new Dictionary<string, string?> { ["ProductImages:Path"] = _productImagesPath }));
         builder.ConfigureServices(services =>
         {
             // Program registers SQLite for "Testing"; replace every piece of that registration
@@ -215,5 +220,11 @@ public sealed class SqlServerWebAppFactory : WebApplicationFactory<OnlineContrac
             foreach (var descriptor in existing) services.Remove(descriptor);
             services.AddDbContext<AppDbContext>(options => options.UseSqlServer(_connectionString));
         });
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        try { if (Directory.Exists(_productImagesPath)) Directory.Delete(_productImagesPath, recursive: true); } catch { }
     }
 }

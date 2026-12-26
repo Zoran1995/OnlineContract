@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Data.Sqlite;
 using OnlineContract.Data;
@@ -12,10 +13,15 @@ namespace OnlineContract.Tests;
 public class WebAppFactory : WebApplicationFactory<OnlineContract.Controllers.Program>
 {
     private SqliteConnection? _connection;
+    private readonly string _productImagesPath = Path.Combine(Path.GetTempPath(), "oc-tests-product-images-" + Guid.NewGuid().ToString("N"));
 
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
     {
         builder.UseSetting(Microsoft.AspNetCore.Hosting.WebHostDefaults.EnvironmentKey, "Testing");
+        // appsettings.json points ProductImages:Path at a Windows folder. On Linux that is a relative folder name, which the app
+        // would create in the working directory (the test output folder), where its backslashes break later MSBuild globbing.
+        builder.ConfigureAppConfiguration((_, config) =>
+            config.AddInMemoryCollection(new Dictionary<string, string?> { ["ProductImages:Path"] = _productImagesPath }));
         builder.ConfigureServices(services =>
         {
             // Remove existing DbContext registrations
@@ -45,6 +51,7 @@ public class WebAppFactory : WebApplicationFactory<OnlineContract.Controllers.Pr
         {
             _connection?.Dispose();
             _connection = null;
+            try { if (Directory.Exists(_productImagesPath)) Directory.Delete(_productImagesPath, recursive: true); } catch { }
         }
     }
 
