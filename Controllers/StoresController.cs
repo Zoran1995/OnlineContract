@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using OnlineContract.Data;
@@ -62,8 +63,13 @@ namespace OnlineContract.Controllers
         }
 
         [HttpPut("{id}")]
-        public async Task<IActionResult> UpdateStore(int id, Dtos.StoreUpdateDto dto, int? userId)
+        [Authorize]
+        public async Task<IActionResult> UpdateStore(int id, Dtos.StoreUpdateDto dto)
         {
+            // Store details are maintained by managers and administrators only (same as the Store Details page).
+            if (!UserContextHelper.IsManagerOrAdmin(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
+            var currentUserId = UserContextHelper.GetCurrentUserId(HttpContext);
+            var actorId = currentUserId > 0 ? currentUserId : 2;
             try
             {
                 var store = await _db.Stores.FirstOrDefaultAsync(s => s.StoreId == id);
@@ -81,15 +87,15 @@ namespace OnlineContract.Controllers
                 if (email is not null) store.Email = email;
                 if (hours is not null) store.WorkingHours = hours;
 
-                store.LastModifiedUserId = userId ?? 2;
+                store.LastModifiedUserId = actorId;
 
                 await _db.SaveChangesAsync();
-                await LoggerHelper.LogEventAsync(_db, Helpers.EventType.Information, "Store details updated", $"StoreId={store.StoreId}, Name={store.Name}", userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, Helpers.EventType.Information, "Store details updated", $"StoreId={store.StoreId}, Name={store.Name}", actorId);
                 return Ok(new { success = true, message = "Store details have been saved successfully." });
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, Helpers.EventType.Error, "Update store failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, Helpers.EventType.Error, "Update store failed", ex.ToString(), actorId);
                 return StatusCode(StatusCodes.Status500InternalServerError);
             }
         }

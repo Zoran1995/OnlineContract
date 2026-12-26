@@ -29,10 +29,11 @@
   function updateButtonsState() {
     const hasSel = !!selectedId;
     if (btnOpen) btnOpen.disabled = !hasSel;
-    // Delete enabled only for Draft rows
+    // Delete/Cancel enabled for Draft, Submitted, InProgress, Completed
     const sel = items.find(x => (x.id ?? x.contractId ?? x.contract_id) === selectedId);
     const selState = String(sel?.contractState ?? sel?.contract_state ?? sel?.state ?? '').toLowerCase();
-    const canDelete = hasSel && selState === 'draft';
+    const cancellableStates = ['draft', 'submitted', 'inprogress', 'completed'];
+    const canDelete = hasSel && cancellableStates.includes(selState);
     if (btnDelete) btnDelete.disabled = !canDelete;
   }
 
@@ -150,35 +151,49 @@
     if (!selectedId) { try { showToast('warning', 'Select a contract first'); } catch {} return; }
     const dlg = document.getElementById('contractDeleteConfirm');
     const okBtn = document.getElementById('contractConfirmOk');
+    const reasonEl = document.getElementById('cancelReason');
     if (!dlg || !okBtn || !dlg.showModal) {
-      if (!confirm('Delete the selected contract? This action cannot be undone.')) return;
+      if (!confirm('Cancel the selected order? This action cannot be undone.')) return;
+      await proceedDelete('');
+      return;
     } else {
+      // Clear previous reason
+      if (reasonEl) reasonEl.value = '';
       let resolved = false;
       const onOk = (e) => { e.preventDefault(); resolved = true; try { dlg.close(); } catch {} };
       okBtn.addEventListener('click', onOk, { once: true });
-      dlg.addEventListener('close', () => { if (resolved) proceedDelete(); }, { once: true });
-      try { dlg.showModal(); } catch { if (!confirm('Delete the selected contract? This action cannot be undone.')) return; }
+      dlg.addEventListener('close', () => { 
+        if (resolved) {
+          const reason = reasonEl ? reasonEl.value.trim() : '';
+          proceedDelete(reason); 
+        }
+      }, { once: true });
+      try { dlg.showModal(); } catch { if (!confirm('Cancel the selected order? This action cannot be undone.')) return; await proceedDelete(''); }
       if (!dlg.open && !resolved) return;
       if (!dlg.open && resolved) return;
       return;
     }
-
-    await proceedDelete();
   }
 
-  async function proceedDelete() {
+  async function proceedDelete(reason) {
     try {
-      const res = await fetch(`${apiBase}/${encodeURIComponent(selectedId)}/delete`, {
+      const res = await fetch(`${apiBase}/${encodeURIComponent(selectedId)}/cancel`, {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Accept': 'application/json' }
+        headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: reason || '' })
       });
       if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      try { showToast('info', 'The contract was deleted successfully.'); } catch {}
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data.message || 'Failed to cancel order';
+        try { showToast('error', msg); } catch {}
+        return;
+      }
+      try { showToast('info', data.message || 'The order was cancelled successfully.'); } catch {}
       selectedId = null; updateButtonsState(); await load();
     } catch {
-      try { showToast('error', 'Failed to delete contract'); } catch {}
+      try { showToast('error', 'Failed to cancel order'); } catch {}
     }
   }
 

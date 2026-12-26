@@ -20,6 +20,15 @@
   function showLoading(){}
   function hideLoading(){}
 
+  // Note endpoints also report business errors (e.g. stale stamp) as HTTP 200 with success:false
+  async function readOutcome(r) {
+    if (!r) return { ok: false, message: null };
+    let data = null;
+    try { data = await r.json(); } catch { data = null; }
+    if (!r.ok || (data && data.success === false)) return { ok: false, message: (data && data.message) || null };
+    return { ok: true, message: null };
+  }
+
   async function load() {
     try {
       const q = new URLSearchParams();
@@ -298,6 +307,13 @@
         }
         if (res) {
           if (res.ok) {
+            // Some validation errors come back as HTTP 200 with success:false; the modal then stays open
+            let data = null;
+            try { data = await res.json(); } catch { data = null; }
+            if (data && data.success === false) {
+              try { showToast('warning', data.message || 'Failed to save the note. Please try again later.'); } catch {}
+              return;
+            }
             try{ const msg = editId ? 'Note has been successfully updated.' : 'Note has been added successfully.'; showToast('info', msg); }catch{};
             const dlg = document.getElementById('addNoteModal'); try{ dlg.close(); }catch{}; await load();
           } else {
@@ -354,10 +370,11 @@
         if (!meta) { try { showToast('error','Failed to retrieve note info.'); } catch {} return; }
         const newActive = !meta.isActive;
         const res = await fetch(`${apiBase}/${selectedId}`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify({ IsActive: newActive }) });
-        if (res && res.ok) {
+        const outcome = await readOutcome(res);
+        if (outcome.ok) {
           try { showToast('info', newActive ? 'Note has been activated.' : 'Note has been deactivated.'); } catch {}
         } else {
-          try { showToast('error','Failed to change active state.'); } catch {}
+          try { showToast('error', outcome.message || 'Failed to change active state.'); } catch {}
         }
       } catch (e) {
         try { showToast('error','Failed to change active state.'); } catch {}
@@ -380,16 +397,18 @@
         if (meta.productId && Number(meta.productId) > 0) {
           const body = { Delete: [{ Id: selectedId, Stamp: meta.stamp }] };
           const r = await fetch(`/api/products/${meta.productId}/notes`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify(body) });
-          if (r && r.ok) { try { showToast('info','The note was deleted successfully.'); } catch {} 
+          const outcome = await readOutcome(r);
+          if (outcome.ok) { try { showToast('info','The note was deleted successfully.'); } catch {} 
             // clear selection after action
             selectedId = null; selectedRow = null; try { render(); } catch {};
-            await load(); updateMenuState(); } else { try { showToast('error','Failed to delete note.'); } catch {} }
+            await load(); updateMenuState(); } else { try { showToast('error', outcome.message || 'Failed to delete note.'); } catch {} }
         } else if (meta.contractId && Number(meta.contractId) > 0) {
           const body = { Delete: [{ Id: selectedId, Stamp: meta.stamp }] };
           const r = await fetch(`/api/contracts/${meta.contractId}/notes`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify(body) });
-          if (r && r.ok) { try { showToast('info','The note was deleted successfully.'); } catch {} 
+          const outcome = await readOutcome(r);
+          if (outcome.ok) { try { showToast('info','The note was deleted successfully.'); } catch {} 
             selectedId = null; selectedRow = null; try { render(); } catch {};
-            await load(); updateMenuState(); } else { try { showToast('error','Failed to delete note.'); } catch {} }
+            await load(); updateMenuState(); } else { try { showToast('error', outcome.message || 'Failed to delete note.'); } catch {} }
         } else {
           try { showToast('error','Note is not linked to a product or contract; cannot delete.'); } catch {}
         }
@@ -406,14 +425,16 @@
         if (meta.productId && Number(meta.productId) > 0) {
           const body = { SetMainId: selectedId, SetMainStamp: meta.stamp };
           const r = await fetch(`/api/products/${meta.productId}/notes`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify(body) });
-          if (r && r.ok) { try { showToast('info','Note has been set as main.'); } catch {} 
+          const outcome = await readOutcome(r);
+          if (outcome.ok) { try { showToast('info','Note has been set as main.'); } catch {} 
             // clear selection after action
             selectedId = null; selectedRow = null; try { render(); } catch {};
-            await load(); updateMenuState(); } else { try { showToast('error','Failed to set note as main.'); } catch {} }
+            await load(); updateMenuState(); } else { try { showToast('error', outcome.message || 'Failed to set note as main.'); } catch {} }
         } else if (meta.contractId && Number(meta.contractId) > 0) {
           const body = { SetMainId: selectedId, SetMainStamp: meta.stamp };
           const r = await fetch(`/api/contracts/${meta.contractId}/notes`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify(body) });
-          if (r && r.ok) { try { showToast('info','Note has been set as main.'); } catch {} await load(); updateMenuState(); } else { try { showToast('error','Failed to set note as main.'); } catch {} }
+          const outcome = await readOutcome(r);
+          if (outcome.ok) { try { showToast('info','Note has been set as main.'); } catch {} await load(); updateMenuState(); } else { try { showToast('error', outcome.message || 'Failed to set note as main.'); } catch {} }
         } else {
           try { showToast('error','Note is not linked to a product or contract; cannot set as main.'); } catch {}
         }

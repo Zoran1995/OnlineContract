@@ -161,6 +161,13 @@ namespace OnlineContract.Services.DraftPurge
 
             var result = await purgeService.ExecuteAsync(request, ct);
 
+            if (!result.Started)
+            {
+                // The run was rejected before it started (e.g. another run is in progress). Move next_run_dt forward,
+                // otherwise the past-due schedule would trigger the purge again every 100 ms.
+                await UpdateNextRunOnlyAsync(ct);
+            }
+
             if (result.Success)
             {
                 _logger.LogInformation("Scheduled Draft Contract Purge completed. Deleted: {Deleted}, Failed: {Failed}",

@@ -1,8 +1,10 @@
+using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using OnlineContract.Data;
 using OnlineContract.Helpers;
 using OnlineContract.Models;
+using OnlineContract.Services;
 using OnlineContract.Services.DraftPurge;
 using Xunit;
 using TaskStatusEnum = OnlineContract.Helpers.TaskStatus;
@@ -69,6 +71,87 @@ public class DraftContractPurgeServiceTests : IClassFixture<WebAppFactory>
         };
 
         Assert.Equal(DraftPurgeStatus.SuccessfulNothingProcessed, result.Status);
+    }
+
+    [Fact]
+    public void DraftPurgeResult_Status_ReturnsCancelled_WhenCancelledByUser()
+    {
+        var result = new DraftContractPurgeResult
+        {
+            Success = true,
+            DeletedCount = 3,
+            Cancelled = true
+        };
+
+        Assert.Equal(DraftPurgeStatus.Cancelled, result.Status);
+    }
+
+    #endregion
+
+    #region Background runner
+
+    [Fact]
+    public async Task BackgroundProcessRunner_AllowsOneRunPerProcess_AndAFailingRunDoesNotBlockTheNextOne()
+    {
+        var runner = _factory.Services.GetRequiredService<IBackgroundProcessRunner>();
+        var name = "Test process " + Guid.NewGuid();
+        var release = new TaskCompletionSource();
+        var gotDbContext = false;
+
+        Assert.True(runner.TryStart(name, async (services, _) =>
+        {
+            // Runs in its own DI scope, not in the (already finished) HTTP request scope
+            gotDbContext = services.GetRequiredService<AppDbContext>() != null;
+            await release.Task;
+        }));
+        Assert.False(runner.TryStart(name, (_, _) => Task.CompletedTask));
+
+        release.SetResult();
+        await runner.GetRun(name)!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(gotDbContext);
+
+        Assert.True(runner.TryStart(name, (_, _) => throw new InvalidOperationException("Simulated failure")));
+        await runner.GetRun(name)!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(runner.TryStart(name, (_, _) => Task.CompletedTask));
+        await runner.GetRun(name)!.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private sealed class TestLifetime : Microsoft.Extensions.Hosting.IHostApplicationLifetime
+    {
+        private readonly CancellationTokenSource _stopping = new();
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => _stopping.Token;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() => _stopping.Cancel();
+    }
+
+    [Fact]
+    public async Task BackgroundProcessRunner_OnShutdown_CancelsTheRun_AndWaitsUntilItHasRecordedItsResult()
+    {
+        // Registered as a hosted service, so the host calls StopAsync when the application stops
+        var registered = _factory.Services.GetRequiredService<IBackgroundProcessRunner>();
+        Assert.Contains(_factory.Services.GetServices<Microsoft.Extensions.Hosting.IHostedService>(), s => ReferenceEquals(s, registered));
+
+        var lifetime = new TestLifetime();
+        var runner = new BackgroundProcessRunner(
+            _factory.Services.GetRequiredService<IServiceScopeFactory>(), lifetime,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<BackgroundProcessRunner>.Instance);
+        var resultRecorded = false;
+        Assert.True(runner.TryStart("Shutdown test", async (_, token) =>
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            catch (OperationCanceledException)
+            {
+                // Like the purge: after cancellation it still writes its final status
+                await Task.Delay(200, CancellationToken.None);
+                resultRecorded = true;
+            }
+        }));
+
+        lifetime.StopApplication();
+        await runner.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(resultRecorded);
     }
 
     #endregion
@@ -519,6 +602,70 @@ public class DraftContractPurgeServiceTests : IClassFixture<WebAppFactory>
             {
                 db.SchedulerProcesses.Remove(proc);
             }
+            await db.SaveChangesAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ProcessesRun_DraftPurge_ReturnsAccepted_AndTheRunFinishesInTheBackground()
+    {
+        int processId;
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var process = new SchedulerProcess
+            {
+                Name = "Draft Contract Purge",
+                Description = "Test process",
+                LastStartDt = new DateTime(1900, 1, 1),
+                LastEndDt = new DateTime(1900, 1, 1),
+                IsActive = true,
+                IsDeleted = false,
+                Stamp = 0
+            };
+            db.SchedulerProcesses.Add(process);
+            await db.SaveChangesAsync();
+            processId = process.Id;
+        }
+
+        try
+        {
+            var (client, cookie) = await _factory.CreateAuthenticatedClientAsync("admin", "Password1");
+            if (!string.IsNullOrEmpty(cookie)) client.DefaultRequestHeaders.Add("Cookie", cookie.Split(';')[0]);
+
+            var response = await client.PostAsync($"/api/processes/{processId}/run", null);
+
+            // The request no longer waits for the whole purge (which can take minutes)
+            Assert.Equal(System.Net.HttpStatusCode.Accepted, response.StatusCode);
+            var body = await response.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            Assert.True(body.GetProperty("success").GetBoolean());
+            Assert.Equal("Started", body.GetProperty("status").GetString());
+
+            var run = _factory.Services.GetRequiredService<IBackgroundProcessRunner>().GetRun(DraftContractPurgeService.ProcessName);
+            Assert.NotNull(run);
+            await run!.WaitAsync(TimeSpan.FromSeconds(30));
+
+            // The background run created its task and finalized it together with the process
+            // (the SQL Server purge itself cannot run on SQLite; tests/SqlServer cover it end to end).
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var task = await db.Tasks.AsNoTracking()
+                .Where(t => t.Subject == "Draft Contract Purge" && t.InitiatedByUserId == 124)
+                .OrderByDescending(t => t.Id)
+                .FirstAsync();
+            Assert.NotEqual((int)TaskStatusEnum.Started, task.Status);
+            Assert.NotEqual((int)TaskStatusEnum.NotStarted, task.Status);
+            var process = await db.SchedulerProcesses.AsNoTracking().SingleAsync(p => p.Id == processId);
+            Assert.NotNull(process.LastEndDt);
+            Assert.True(process.LastEndDt >= process.LastStartDt);
+        }
+        finally
+        {
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            db.Tasks.RemoveRange(db.Tasks.Where(t => t.Subject == "Draft Contract Purge" && t.InitiatedByUserId == 124));
+            var proc = await db.SchedulerProcesses.FindAsync(processId);
+            if (proc != null) db.SchedulerProcesses.Remove(proc);
             await db.SaveChangesAsync();
         }
     }

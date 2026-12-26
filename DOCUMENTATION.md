@@ -1,33 +1,41 @@
-# OnlineContract - Comprehensive Documentation
+# 👶 KidzStyle – Technical Documentation
+
+> Complete API Reference, Database Schema, and Developer Guide for the Children's Clothing E-commerce Platform
+
+---
 
 ## Table of Contents
 1. [Project Overview](#project-overview)
 2. [Technology Stack](#technology-stack)
-3. [Database Schema](#database-schema)
-4. [API Endpoints](#api-endpoints)
-5. [Frontend Pages](#frontend-pages)
-6. [Services](#services)
-7. [Authentication & Authorization](#authentication--authorization)
-8. [Key Features](#key-features)
-9. [Data Transfer Objects (DTOs)](#data-transfer-objects-dtos)
-10. [Helper Classes](#helper-classes)
-11. [Testing](#testing)
+3. [UI/UX Design System](#uiux-design-system)
+4. [Database Schema](#database-schema)
+5. [API Endpoints](#api-endpoints)
+6. [Frontend Pages](#frontend-pages)
+7. [Services](#services)
+8. [Authentication & Authorization](#authentication--authorization)
+9. [Key Features](#key-features)
+10. [Data Transfer Objects (DTOs)](#data-transfer-objects-dtos)
+11. [Helper Classes](#helper-classes)
+12. [Testing](#testing)
+13. [Configuration](#configuration)
+14. [Deployment Notes](#deployment-notes)
 
 ---
 
 ## Project Overview
 
-**OnlineContract** is a full-stack e-commerce contract management system built with ASP.NET Core. It serves as an online platform for managing contracts, products, users, stores, payments, and tasks. The application supports both customers and administrative users with role-based access control.
+**KidzStyle** is a full-stack e-commerce platform specialized in children's clothing, built with ASP.NET Core and a modern pastel-themed frontend. The platform serves as an online store for parents to browse and purchase quality children's apparel with features like size/color variants, multiple store locations, and secure online payments.
 
 ### Key Capabilities
-- **Contract Management**: Create, track, and manage customer contracts through various states (Draft → Submitted → Accepted → Delivered, etc.)
-- **Product Catalog**: Browse products with variants (size, color), inventory tracking across multiple stores
-- **Shopping Cart**: Both authenticated and anonymous cart functionality with session bridging
-- **Payment Processing**: Integration with WSPay payment gateway for online payments
-- **User Management**: Multi-role system with customers, workers, managers, and administrators
-- **Task Management**: Workflow tasks with approval rules for write-offs and refunds
-- **Reporting**: End-of-Month (EOM) reports with PDF generation
-- **Store Management**: Multiple store locations with inventory per store
+- **🛒 Online Store**: Browse adorable children's clothing with advanced filtering by size, color, and price
+- **👗 Product Catalog**: Products with variants (size, color), professional photos, inventory tracking
+- **🛍️ Shopping Cart**: Both authenticated and anonymous cart functionality with seamless session bridging
+- **💳 Payment Processing**: Integration with WSPay payment gateway + Cash on Delivery option
+- **👨‍👩‍👧 User Management**: Multi-role system with customers, workers, managers, and administrators
+- **📦 Order Management**: Track orders through various states (Draft → Submitted → Accepted → Delivered)
+- **⭐ Customer Reviews**: Star ratings and testimonials to build trust
+- **📊 Reporting**: End-of-Month (EOM) reports with PDF generation
+- **🏪 Multi-Store**: Multiple store locations with inventory per store
 
 ---
 
@@ -49,7 +57,156 @@
 |-----------|------------|
 | UI Framework | Vanilla HTML/CSS/JavaScript |
 | CSS Framework | TailwindCSS + DaisyUI (via CDN) |
+| Theme | Custom Pastel Theme (child-friendly design) |
+| Font | Poppins (Google Fonts) |
+| Icons | Material Icons (Google) |
 | Build Tools | PostCSS, TailwindCSS config |
+
+### Design Philosophy
+- **Child-Friendly**: Soft pastel colors that appeal to parents shopping for children
+- **Modern & Clean**: Glassmorphism effects, smooth animations, rounded corners
+- **Trust-Building**: Customer reviews, star ratings, quality guarantees
+- **Responsive**: Mobile-first design for shopping on any device
+
+---
+
+## UI/UX Design System
+
+### Color Palette
+
+| Color | CSS Variable | Hex Value | Usage |
+|-------|--------------|-----------|-------|
+| Brand Primary | `--brand-500` | `#7a62ff` | Buttons, links, accents |
+| Brand Light | `--brand-100` | `#ebe6ff` | Hover states, backgrounds |
+| Brand Dark | `--brand-700` | `#5c48cc` | Active states |
+| Pastel Pink | `--pastel-pink` | `#ffdee9` | Gradients, cards |
+| Pastel Blue | `--pastel-blue` | `#bde4ff` | Gradients, highlights |
+| Pastel Yellow | `--pastel-yellow` | `#fff9c4` | Accents |
+| Pastel Lavender | `--pastel-lavender` | `#e8dff5` | Backgrounds |
+| Pastel Mint | `--pastel-mint` | `#c8f7dc` | Success states |
+| Surface | `--surface` | `#ffffff` | Cards, modals |
+| Text Primary | `--text-primary` | `#1f2937` | Main text |
+| Text Muted | `--text-muted` | `#6b7280` | Secondary text |
+
+### Typography
+
+```css
+/* Primary Font */
+font-family: 'Poppins', sans-serif;
+
+/* Headings */
+h1: 2.5rem (40px), font-weight: 700
+h2: 2rem (32px), font-weight: 600
+h3: 1.5rem (24px), font-weight: 600
+
+/* Body Text */
+body: 1rem (16px), font-weight: 400
+small: 0.875rem (14px), font-weight: 400
+```
+
+### Component Styles
+
+#### Buttons
+```css
+/* Primary Button */
+.btn-primary {
+  background: linear-gradient(135deg, var(--brand-500), #9f7aea);
+  color: white;
+  border-radius: 0.5rem;
+  padding: 0.75rem 1.5rem;
+  transition: all 0.3s ease;
+}
+
+/* Ghost/Outline Button */
+.btn-outline {
+  border: 2px solid var(--brand-500);
+  color: var(--brand-500);
+  background: transparent;
+}
+```
+
+#### Cards
+```css
+/* Product Card */
+.card {
+  background: white;
+  border-radius: 1rem;
+  box-shadow: 0 4px 15px rgba(0, 0, 0, 0.08);
+  transition: transform 0.3s, box-shadow 0.3s;
+}
+
+.card:hover {
+  transform: translateY(-5px);
+  box-shadow: 0 8px 25px rgba(0, 0, 0, 0.12);
+}
+```
+
+#### Glassmorphism Effects
+```css
+/* Glass Panel */
+.glass {
+  background: rgba(255, 255, 255, 0.85);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+}
+```
+
+### Animation Guidelines
+
+| Animation | Duration | Easing | Usage |
+|-----------|----------|--------|-------|
+| Hover transitions | 0.3s | ease | Buttons, cards |
+| Fade in | 0.5s | ease-out | Page elements |
+| Slide up | 0.6s | cubic-bezier | Hero content |
+| Scale | 0.3s | ease | Icons, avatars |
+
+### Page Layout Structure
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                         Navbar                               │
+│  [Logo] [Home] [Collections] [About] [Contact]    [Cart] 🛒  │
+├─────────────────────────────────────────────────────────────┤
+│                                                              │
+│                      Hero Section                            │
+│           "Adorable Clothes for Your Little Ones"            │
+│                    [Shop Now Button]                         │
+│                                                              │
+├─────────────────────────────────────────────────────────────┤
+│                                                              │
+│                   Featured Products                          │
+│    ┌─────┐  ┌─────┐  ┌─────┐  ┌─────┐                       │
+│    │Card │  │Card │  │Card │  │Card │                       │
+│    └─────┘  └─────┘  └─────┘  └─────┘                       │
+│                                                              │
+├─────────────────────────────────────────────────────────────┤
+│                                                              │
+│                   Customer Reviews                           │
+│                  ⭐⭐⭐⭐⭐ (4.8/5)                          │
+│                 "Great quality clothes!"                     │
+│                                                              │
+├─────────────────────────────────────────────────────────────┤
+│                         Footer                               │
+│       [About] [Terms] [Privacy] [Contact]                   │
+│              © 2026 KidzStyle                                │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### Responsive Breakpoints
+
+| Breakpoint | Width | Usage |
+|------------|-------|-------|
+| Mobile | < 640px | Single column, stacked nav |
+| Tablet | 640px - 1024px | 2-column grid |
+| Desktop | > 1024px | Full layout, 4-column grid |
+
+### Accessibility Guidelines
+
+- **Color Contrast**: All text meets WCAG AA standards (4.5:1 ratio)
+- **Focus States**: Visible focus rings on interactive elements
+- **Alt Text**: All product images have descriptive alt text
+- **Keyboard Navigation**: Full keyboard accessibility
+- **Screen Readers**: Proper ARIA labels and semantic HTML
 
 ### Infrastructure
 | Component | Technology |
@@ -139,7 +296,12 @@
 - `dbo.fn_get_lookup_value(@id)` - Get lookup value by ID
 - `dbo.ufn_contract_next_state_names(@state)` - Valid next states for a contract
 - `dbo.ufn_item_next_state_names(@state)` - Valid next states for contract items
-- `dbo.usp_DeleteDraftContractsBatch` - Batch delete expired draft contracts
+- `dbo.usp_DeleteDraftContractsBatch` - Batch delete expired draft contracts (one transaction per contract; a contract
+  that cannot be deleted is logged to `event_log` and counted as failed). Like every module it must be created with
+  `QUOTED_IDENTIFIER` and `ANSI_NULLS` ON (filtered indexes on `dbo.contract`); `schema.sql` sets both explicitly.
+  It runs with `XACT_ABORT ON`, so a cancelled or timed-out call (e.g. application shutdown) rolls back only the
+  contract in progress instead of leaving its transaction open on the connection.
+  Its child deletes rely on the `contract_id` indexes of `task`, `note` (`IX_note_contract`), `contract_det` and `payment`.
 
 ---
 
@@ -155,19 +317,20 @@
 | POST | `/api/auth/forgot-password` | Request password reset | No |
 | GET | `/api/auth/reset-token/{token}` | Validate reset token | No |
 | POST | `/api/auth/reset-password` | Complete password reset | No |
-| POST | `/api/register` | User registration | No |
+| POST | `/api/register` | User registration (always Customer; another role only when called by a signed-in Manager/Admin, and only Admin may assign Administrator) | No |
 
 ### Users (`/api/users`)
+Manager or Administrator only (403 for other roles). Managers cannot assign the Administrator role or change Administrator accounts. The audit user is taken from the signed-in session (a `userId` query value is ignored).
+
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
-| GET | `/api/users` | List users (paginated, filterable) | Yes |
-| GET | `/api/users/{id}` | Get user details | Yes |
-| POST | `/api/users` | Create user | Yes |
-| PUT | `/api/users/{id}` | Update user | Yes |
-| POST | `/api/users/{id}/activate` | Activate user | Yes |
-| POST | `/api/users/{id}/deactivate` | Deactivate user | Yes |
-| DELETE | `/api/users/{id}` | Delete user | Yes |
-| POST | `/api/users/change-temp-password` | Change temporary password | Yes |
+| GET | `/api/users` | List users (paginated, filterable) | Manager/Admin |
+| POST | `/api/users` | Create user | Manager/Admin |
+| PUT | `/api/users/{id}` | Update user | Manager/Admin |
+| POST | `/api/users/{id}/activate` | Activate user | Manager/Admin |
+| POST | `/api/users/{id}/deactivate` | Deactivate user | Manager/Admin |
+| POST | `/api/users/{id}/delete` | Delete user (soft) | Manager/Admin |
+| POST | `/api/users/change-temp-password` | Change temporary password | No |
 
 ### Groups/Teams (`/api/groups`)
 | Method | Endpoint | Description | Auth |
@@ -197,14 +360,14 @@
 ### Contract Items Workflow (`/api/contracts/items`)
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
-| GET | `/api/contracts/items/{id}/state/modal-data` | Get state change modal data | Yes |
-| POST | `/api/contracts/items/{id}/state/set` | Set item state | Yes |
+| GET | `/api/contracts/items/{id}/state/modal-data` | Get state change modal data | Contract owner or staff |
+| POST | `/api/contracts/items/{id}/state/set` | Set item state | Staff (Worker/Manager/Admin) |
 
 ### Contract Notes (`/api/contracts/{id}/notes`)
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
-| GET | `/api/contracts/{id}/notes` | List notes for contract | Yes |
-| POST | `/api/contracts/{id}/notes` | Add note to contract | Yes |
+| GET | `/api/contracts/{id}/notes` | List notes for contract | Contract owner or staff |
+| PUT | `/api/contracts/{id}/notes` | Add/update/delete notes (bulk) | Contract owner or staff |
 
 ### Products (`/api/products`)
 | Method | Endpoint | Description | Auth |
@@ -258,15 +421,23 @@
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
 | GET | `/api/stores` | List all stores | No |
-| PUT | `/api/stores/{id}` | Update store details | Yes |
+| PUT | `/api/stores/{id}` | Update store details | Manager/Admin |
 
 ### Payments (`/api/payments`)
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
 | GET | `/api/payments/status` | Get payment status | No |
-| POST | `/api/payments/webhook` | Generic payment webhook | No |
+| POST | `/api/payments/webhook` | Legacy generic payment webhook (marks contract paid) | HMAC signature |
 | POST | `/api/payments/wspay/callback` | WSPay callback (success/failure) | No |
 | POST | `/api/payments/wspay/mock-callback` | Mock callback (testing only) | No |
+
+`/api/payments/webhook` requires `contractId`, `status`, `timestamp` (Unix seconds, at most 5 minutes from server time) and
+`signature` = hex (or Base64) HMAC-SHA256 of `"{contractId}|{status}|{timestamp}"` with `Payments:WSPay:WebhookSecret`.
+Without a configured secret the endpoint returns 503; an invalid signature or stale timestamp returns 401.
+
+Online submit keeps one payable request per contract: retrying with the same amount returns the existing pending
+reference; if the amount changed, the old pending request is marked `Cancelled` and a success callback for it is rejected
+(logged as a warning so staff can refund it).
 
 ### Tasks (`/api/tasks`)
 | Method | Endpoint | Description | Auth |
@@ -274,11 +445,13 @@
 | GET | `/api/tasks` | List tasks (paginated, filterable) | Yes |
 | GET | `/api/tasks/{id}` | Get task details | Yes |
 | GET | `/api/tasks/lookups` | Get priority/status lookups | Yes |
-| GET | `/api/tasks/contract-pending` | Check pending tasks for contract | Yes |
-| PUT | `/api/tasks/{id}` | Update task | Yes |
-| POST | `/api/tasks/{id}/status` | Set task status | Yes |
+| GET | `/api/tasks/contract-pending` | Check pending tasks for contract | Contract owner or staff |
+| PUT | `/api/tasks/{id}` | Update priority/comments (admin, assignee or its owner, initiator - same as status change). The comments of an approval request (Refund Approval / Write-Off; `isApprovalTask` in `GET /api/tasks/{id}`) cannot be changed - they carry the requested amount | Yes |
+| POST | `/api/tasks/{id}/status` | Set task status. Only the team an approval request is assigned to (or an administrator) can approve or reject it (`403` otherwise; the requester can still cancel it). Approving a refund task processes the refund; if it fails (no completed payment, unreadable amount, refund rejected) the whole change is rolled back and `400 { success:false, message }` is returned | Yes |
 
 ### Notes (`/api/notes`)
+Staff only (Worker/Manager/Admin); other users get 403.
+
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
 | GET | `/api/notes` | List all notes | Yes |
@@ -301,8 +474,8 @@
 ### Event Log (`/api/event-log`)
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
-| GET | `/api/event-log` | List events (paginated, filterable) | Yes |
-| GET | `/api/event-log/export` | Export events to CSV | Yes |
+| GET | `/api/event-log` | List events (paginated, filterable) | Manager/Admin |
+| GET | `/api/event-log/export` | Export events to CSV (same filters as the grid, incl. `userId`) | Manager/Admin |
 
 ### Reports (`/api/reports`)
 | Method | Endpoint | Description | Auth |
@@ -316,45 +489,72 @@
 | GET | `/api/processes` | List scheduler processes | Yes |
 | POST | `/api/processes/{id}/activate` | Activate process | Yes |
 | POST | `/api/processes/{id}/deactivate` | Deactivate process | Yes |
-| POST | `/api/processes/{id}/run` | Run process manually | Yes |
+| POST | `/api/processes/{id}/run` | Run process manually. EOM Report runs synchronously (200). Draft Contract Purge returns `202 { status: "Started" }` and continues in the background (the Processes page follows it until it finishes); `409` while a run is in progress | Yes |
+| POST | `/api/processes/{id}/cancel` | Cancel a running process (a running Draft Contract Purge stops after its current batch) | Yes |
 
 ### Utility Endpoints
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
 | GET | `/whoami` | Get current user info | No |
 | GET | `/api/email-health` | Email service health check | Yes |
+| POST | `/api/log-client-error` | Browser error reporting to the event log (user taken from session, max 30 requests/min per client) | No |
 
 ---
 
 ## Frontend Pages
 
-### Public Pages
+### Public Pages (Customer-Facing)
 | Page | Route | Description |
 |------|-------|-------------|
-| `home.html` | `/home` | Landing page with Browse button |
-| `about.html` | `/about` | About page with store information |
-| `address.html` | `/address` | Store addresses and details |
-| `collections.html` | `/collections` | Product catalog with filters |
-| `product-details.html` | `/product-details?id=X` | Product detail page with variant selection |
-| `login.html` | `/login` | Login form |
-| `reset-password.html` | `/reset-password?token=X` | Password reset form |
+| `home.html` | `/home` | 🏠 Landing page with hero, featured products, reviews, FAQ |
+| `about.html` | `/about` | ℹ️ Company story, mission, team information |
+| `address.html` | `/address` | 📍 Store locations with addresses and working hours |
+| `collections.html` | `/collections` | 👗 Product catalog with filters (size, color, price) |
+| `login.html` | `/login` | 🔐 Customer login form |
+| `reset-password.html` | `/reset-password?token=X` | 🔑 Password reset form |
+| `terms.html` | `/terms` | 📜 Terms and conditions |
+| `privacy.html` | `/privacy` | 🔒 Privacy policy |
 
-### Authenticated Pages
+### Key Frontend Features
+
+#### Home Page (`home.html`)
+- **Hero Section**: Animated gradient background, CTA button "Купи Сада"
+- **Featured Products**: 4-card carousel with hover effects
+- **Customer Reviews**: Star ratings, testimonials carousel
+- **Trust Signals**: Quality guarantee, free shipping, secure payment badges
+- **FAQ Accordion**: Common questions with expandable answers
+- **Newsletter Signup**: Email capture for promotions
+
+#### Collections Page (`collections.html`)
+- **Filter Sidebar**: Size chips, color swatches, price range slider
+- **Sort Options**: By price, name, newest
+- **Product Grid**: 4-column responsive grid
+- **Pagination**: Page numbers with arrows
+- **Quick View**: Product preview modal
+- **Image Zoom**: Click to enlarge product photos
+
+### Authenticated Pages (Customer)
 | Page | Route | Description | Role |
 |------|-------|-------------|------|
-| `contracts.html` | `/contracts` | Contract management grid | All |
-| `contract-details.html` | `/contract-details?id=X` | Contract details with items | All |
-| `contractshistory.html` | `/contractshistory` | Historical contracts | All |
-| `contractshistory-details.html` | `/contractshistory-details?id=X` | Historical contract details | All |
-| `profile.html` | `/profile` | User profile management | All |
-| `products.html` | `/products` | Product management grid | Admin/Manager |
-| `notes.html` | `/notes` | Notes management | Admin/Manager |
-| `users.html` | `/users` | User management | Admin/Manager |
-| `tasks.html` | `/tasks` | Task management | Admin/Manager |
-| `eventlog.html` | `/eventlog` | System event log | Admin/Manager |
-| `processes.html` | `/processes` | Scheduler processes | Admin/Manager |
-| `approvalrules.html` | `/approvalrules` | Approval rules config | Admin/Manager |
-| `changestore.html` | `/changestore` | Store management | Admin/Manager |
+| `contract-details.html` | `/contracts/{id}` | 📄 Order details with items | Any signed-in |
+| `contractshistory.html` | `/contractshistory` | 📚 Order history and cart (draft order) | Customer |
+| `contractshistory-details.html` | `/contractshistory/{id}` | 📜 Order details, save/submit | Customer |
+| `profile.html` | `/profile` | 👤 Account settings, address management | Any signed-in |
+
+### Admin Pages (Staff Only)
+| Page | Route | Description | Role |
+|------|-------|-------------|------|
+| `contracts.html` | `/contracts` | 📋 Orders management | Worker+ |
+| `products.html` | `/products` | 📦 Product CRUD management | Worker+ |
+| `product-details.html` | `/products/{id}`, `/products/new` | 🔍 Product editor (variants, stock, photos) | Worker+ |
+| `notes.html` | `/notes` | 📝 Product descriptions editor | Worker+ |
+| `users.html` | `/users` | 👥 User management | Manager+ |
+| `tasks.html` | `/tasks` | ✅ Task/approval workflow | Any signed-in |
+| `eventlog.html` | `/eventlog` | 📊 System event audit log | Manager+ |
+| `processlog.html` | `/processlog` | 🕒 System process log | Manager+ |
+| `processes.html` | `/processes` | ⚙️ Scheduler processes | Worker+ |
+| `approvalrules.html` | `/approvalrules` | 📋 Approval rules config | Worker+ |
+| `changestore.html` | `/changestore` | 🏪 Store information editor | Manager+ |
 
 ### Payment Pages
 | Page | Route | Description |
@@ -423,6 +623,21 @@
 - Session persisted for 8 hours with refresh
 - Temp password flow forces password change on first login
 - Password reset via email token (15-minute expiry)
+- Login returns the same message for an unknown username and a wrong password
+- Legacy unsalted SHA-256 password hashes are upgraded to PBKDF2 on the next successful login
+- Opening `/login` with a valid session redirects to `/home`; an expired/invalid auth cookie shows the login form
+
+### Page Access (server-side)
+Protected HTML pages are checked on the server (`Infrastructure/PageAccessGuard.cs`) after URL rewriting, so both
+`/contracts` and a direct `/contracts.html` request are covered. Not signed in → redirect to `/login`
+(401 for API-style requests); wrong role → redirect to `/home`.
+
+| Pages | Allowed roles |
+|-------|---------------|
+| contracts, approvalrules, processes, products, product-details, notes | Worker, Manager, Admin |
+| users, eventlog, changestore, processlog | Manager, Admin |
+| contractshistory, contractshistory-details | Customer |
+| contract-details, profile, tasks | Any signed-in user |
 
 ### Password Policy
 - Minimum 8 characters
@@ -446,8 +661,8 @@ UserContextHelper.GetCurrentUserId(HttpContext)  // Current user ID
 ```
 
 ### Special Account Behaviors
-- **Team/Group accounts** (`is_group = true`) cannot log in
-- **Deactivated accounts** are blocked from login
+- **Team/Group accounts** (`is_group = true`) cannot sign in by any flow (login, temporary-password change, password reset) and do not receive reset links
+- **Deactivated accounts** are blocked from login, temporary-password change and password reset
 - **System user** (ID=2) is reserved for automated processes
 
 ---
@@ -493,7 +708,9 @@ Draft → Submitted → Accepted/PartiallyAccepted/Rejected → InProgress → C
 - Configurable rules for write-offs and refunds
 - Amount thresholds
 - Percentage thresholds
-- Assigned approvers
+- Assigned approvers (a user or a team); only that team or an administrator can approve or reject the request
+- The request details (e.g. the refund amount in the task comments) cannot be edited
+- Once WSPay has returned the money, the refund is always recorded (also if the browser disconnected meanwhile)
 
 ### 7. Reporting
 - End-of-Month (EOM) reports
@@ -503,7 +720,13 @@ Draft → Submitted → Accepted/PartiallyAccepted/Rejected → InProgress → C
 
 ### 8. Background Jobs
 - **EOM Report Scheduler**: Generates monthly reports automatically
-- **Draft Contract Purge**: Cleans up abandoned draft contracts older than configured threshold
+- **Draft Contract Purge**: Deletes active Draft contracts that have not been changed for more than 30 days
+  (`COALESCE(last_updated_dt, input_dt)`), with their items, notes, tasks and payments. Runs daily at 03:00 and can be
+  started manually on the Processes page (it then runs in the background). Each run creates a system task
+  (Process Log) with the final status: Successful, Successful Nothing Processed, Warning (some contracts could not be
+  deleted), Failed or Cancelled. A run that is rejected because another run is in progress does not touch the process
+  record; the scheduler then moves `next_run_dt` to the next 03:00. On application shutdown a running purge stops,
+  records the status Failed ("interrupted"), and the host waits for that before exiting; the next run continues.
 
 ### 9. Event Logging
 - Three log levels: Information, Warning, Error
@@ -594,7 +817,7 @@ ContractState: Draft(9) through Refunded(21)
 ProductStateInOrder: Draft(22), Submitted(23), Accepted(24), Rejected(25)
 TaskPriority: Urgent(26), High(27), Normal(28), Low(29)
 TaskStatus: NotStarted(30) through SuccessfulNothingProcessed(39)
-ApprovalRuleContext: RefundPayment(40), ContractWriteOff(41)
+ApprovalRuleContext: RefundPayment(41), ContractWriteOff(42)   // lookup_set ids used by seed.sql and the Approval Rules page
 ```
 
 ### Utility Helpers
@@ -643,16 +866,30 @@ Location: `Tests/OnlineContract.Tests.csproj`
 | `ForgotPasswordTests.cs` | Password reset flow |
 | `EomReportServiceTests.cs` | EOM report generation |
 | `DraftContractPurgeServiceTests.cs` | Draft cleanup |
+| `PageAccessGuardTests.cs` | Server-side page access by role, `/login` redirect |
+| `AuthSecurityTests.cs` | Registration roles, login messages, legacy hash upgrade |
+| `UsersApiSecurityTests.cs` | Users API authorization (Manager/Admin rules) |
+| `PaymentsWebhookTests.cs` | Signed legacy payment webhook |
+| `PaymentIntentReuseTests.cs` | One payable request per contract |
+| `SchemaMappingTests.cs` | EF model vs `Database/schema.sql` (columns, text lengths) |
+| `TaskEditRightsAndRefundApprovalTests.cs` | Task edit rights, refund approval rollback |
+| `ContractsExportAndProcessLogTests.cs` | Contract export by role, CSV formula guard, Process Log paging |
+| `SqlServer/DraftPurgeSqlServerTests.cs` | Real SQL Server: schema/seed scripts, purge, manual run, scheduler, item workflow function |
+| `Tests/js/shared.test.mjs` | `shared.js` in jsdom (auth user id, store details payload) |
+| `Tests/js/pages.test.mjs` | Pages in jsdom: popups close and grids refresh on OK/Save, errors keep popups open, user content rendered as text |
 
 ### Test Infrastructure
 | Class | Purpose |
 |-------|---------|
 | `WebAppFactory.cs` | Test application factory |
 | `TestDataSeeder.cs` | Test data setup |
+| `TestUsers.cs` | Creates isolated users (the SQLite test database is shared between test classes) |
+| `SqlServer/SqlServerTestDatabase.cs` | Creates a temporary database from `schema.sql` + `seed.sql` (run like `sqlcmd` without `-I`) and drops it afterwards; `[SqlServerFact]` tests are skipped when SQL Server is not reachable (default `localhost`, Windows auth; override with `ONLINECONTRACT_TEST_SQLSERVER`) |
 
 ### Running Tests
 ```bash
 dotnet test --configuration Debug
+node --test "Tests/js/*.test.mjs"   # requires `npm install` (jsdom)
 ```
 
 ---
@@ -682,9 +919,16 @@ dotnet test --configuration Debug
   "ReportSettings": {
     "OutputDirectory": "./reports",
     "ScheduleTime": "02:00"
+  },
+  "ProductImages": {
+    "Path": "C:\\Projects\\Build\\InstallDocs"
   }
 }
 ```
+
+- `Payments:WSPay:WebhookSecret` also signs the legacy `/api/payments/webhook`; leave it empty to disable that endpoint.
+- `ProductImages:Path` is the folder for uploaded product photos, served under `/product-images`. It is created on startup
+  if missing (default `C:\Projects\Build\InstallDocs`).
 
 ### Environment Variables
 - `ASPNETCORE_ENVIRONMENT`: Development, Staging, Production, Testing
@@ -704,12 +948,16 @@ dotnet test --configuration Debug
 
 ### Database Setup
 ```bash
-# Apply schema
-sqlcmd -S server -d OnlineContract -i Database/schema.sql
+# Apply schema (creates the database if missing; safe to run again)
+sqlcmd -S server -i Database/schema.sql
 
-# Apply seed data
-sqlcmd -S server -d OnlineContract -i Database/seed.sql
+# Apply seed data (safe to run again; note that it resets lookups and approval rules to the seed values)
+sqlcmd -S server -i Database/seed.sql
 ```
+Both scripts set `QUOTED_IDENTIFIER` and `ANSI_NULLS` ON themselves, so they also work with `sqlcmd` without `-I`.
+If the Draft Contract Purge fails with *"DELETE failed because the following SET options have incorrect settings:
+'QUOTED_IDENTIFIER'"*, the procedure was created with `QUOTED_IDENTIFIER OFF`: run `Database/schema.sql` again
+(or only its "6. Stored Procedures" section). The purge checks this before it starts and reports it in the Process Log.
 
 ### Build & Run
 ```bash
@@ -719,4 +967,98 @@ dotnet run --configuration Release
 
 ---
 
-*Last Updated: January 2026*
+## Frontend JavaScript Architecture
+
+### Core Modules
+
+| Module | File | Purpose |
+|--------|------|---------|
+| Shared | `js/shared.js` | Navbar, auth checks, utilities |
+| API Client | `js/api.js` | API request wrapper |
+| Cart | `js/cart.js` | Cart operations |
+| Products | `js/products.js` | Product grid, filters |
+| Auth | `js/auth.js` | Login, registration |
+
+### Toast Notifications
+```javascript
+// Success notification
+showNotification('Производ је додат у корпу!', 'success');
+
+// Error notification
+showNotification('Дошло је до грешке', 'error');
+
+// Warning notification
+showNotification('Молимо попуните сва поља', 'warning');
+```
+
+### Loading States
+```javascript
+// Show loading overlay
+showLoading();
+
+// Hide loading overlay
+hideLoading();
+```
+
+### API Request Pattern
+```javascript
+async function fetchProducts(filters) {
+    showLoading();
+    try {
+        const response = await fetch('/api/products/cards?' + new URLSearchParams(filters));
+        if (!response.ok) throw new Error('Network error');
+        return await response.json();
+    } catch (error) {
+        showNotification('Грешка при учитавању', 'error');
+        throw error;
+    } finally {
+        hideLoading();
+    }
+}
+```
+
+---
+
+## Localization
+
+The application is localized for Serbian (Latin) language:
+
+| English | Serbian |
+|---------|---------|
+| Add to Cart | Додај у корпу |
+| Buy Now | Купи Сада |
+| Products | Производи |
+| My Orders | Моје наруџбе |
+| Profile | Профил |
+| Login | Пријава |
+| Logout | Одјава |
+| Size | Величина |
+| Color | Боја |
+| Price | Цена |
+| Quantity | Количина |
+
+---
+
+## Security Considerations
+
+### Input Validation
+- All API endpoints validate input using Data Annotations
+- SQL injection prevented via Entity Framework parameterized queries
+- XSS prevented via automatic HTML encoding
+
+### Authentication Security
+- Passwords hashed with BCrypt (cost factor: 12)
+- Session cookies: HttpOnly, Secure, SameSite=Strict
+- CSRF protection via anti-forgery tokens
+- Rate limiting on login attempts
+
+### Payment Security
+- WSPay signature verification on callbacks
+- Amount/currency validation before marking as paid
+- Idempotent callback handling
+- PCI compliance via payment gateway
+
+---
+
+*Documentation last updated: January 2026*
+*KidzStyle - Making childhood colorful! 👶🌈*

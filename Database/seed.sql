@@ -9,6 +9,12 @@ SET XACT_ABORT ON;
 USE [OnlineContract];
 GO
 
+/* Inserts into tables with filtered indexes (e.g. dbo.contract) require QUOTED_IDENTIFIER and ANSI_NULLS ON.
+   sqlcmd starts with QUOTED_IDENTIFIER OFF (unless -I is used), so set them explicitly. */
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
 BEGIN TRAN;
 
 /* lookup_set seed (explicit IDs) */
@@ -60,8 +66,9 @@ USING (
     (37 , N'TaskStatus', N'Successful'),
     (38 , N'TaskStatus', N'Warning'),
     (39 , N'TaskStatus', N'Successful Nothing Processed'),
-    (40 , N'ApprovalRuleContext', N'Refund Payment'),
-    (41 , N'ApprovalRuleContext', N'Contract Write-Off')
+    -- 41/42 are used by approval_rule below, the Approval Rules page and Helpers.ApprovalRuleContext (40 is not used)
+    (41 , N'ApprovalRuleContext', N'Refund Payment'),
+    (42 , N'ApprovalRuleContext', N'Contract Write-Off')
 ) AS src(lookup_set_id, set_name, value)
 ON (tgt.lookup_set_id = src.lookup_set_id)
 
@@ -310,10 +317,19 @@ THEN UPDATE SET
     pct_threshold = src.pct_threshold,
     approval_rule_context_id = src.approval_rule_context_id;
 
-/* scheduler_process seed */
+/* scheduler_process seed
+   scheduler_process_id is not an IDENTITY column in schema.sql, so the id is supplied explicitly
+   (previously the INSERT failed with NULL in scheduler_process_id and rolled back the whole seed). */
+DECLARE @is_identity_scheduler_process BIT =
+    CASE WHEN COLUMNPROPERTY(OBJECT_ID('dbo.scheduler_process'), 'scheduler_process_id', 'IsIdentity') = 1 THEN 1 ELSE 0 END;
+DECLARE @next_scheduler_process_id INT;
+
 IF NOT EXISTS (SELECT 1 FROM dbo.scheduler_process WHERE [name] = N'EOM Report Generation')
 BEGIN
+    SET @next_scheduler_process_id = ISNULL((SELECT MAX(scheduler_process_id) FROM dbo.scheduler_process), 0) + 1;
+    IF @is_identity_scheduler_process = 1 SET IDENTITY_INSERT dbo.scheduler_process ON;
     INSERT INTO dbo.scheduler_process (
+        [scheduler_process_id],
         [name],
         [description],
         [last_start_dt],
@@ -324,6 +340,7 @@ BEGIN
         [stamp]
     )
     VALUES (
+        @next_scheduler_process_id,
         N'EOM Report Generation',
         N'Generates monthly End of Month Contract Status Summary reports with PDF output.',
         '1900-01-01',
@@ -333,6 +350,7 @@ BEGIN
         0,
         0
     );
+    IF @is_identity_scheduler_process = 1 SET IDENTITY_INSERT dbo.scheduler_process OFF;
 END
 
 -- Draft Contract Purge: runs daily at 03:00 local time
@@ -342,7 +360,10 @@ BEGIN
     DECLARE @today0300 DATETIME = DATEADD(HOUR, 3, CAST(CAST(@now AS DATE) AS DATETIME));
     DECLARE @next0300 DATETIME = CASE WHEN @now < @today0300 THEN @today0300 ELSE DATEADD(DAY, 1, @today0300) END;
 
+    SET @next_scheduler_process_id = ISNULL((SELECT MAX(scheduler_process_id) FROM dbo.scheduler_process), 0) + 1;
+    IF @is_identity_scheduler_process = 1 SET IDENTITY_INSERT dbo.scheduler_process ON;
     INSERT INTO dbo.scheduler_process (
+        [scheduler_process_id],
         [name],
         [description],
         [last_start_dt],
@@ -353,8 +374,9 @@ BEGIN
         [stamp]
     )
     VALUES (
+        @next_scheduler_process_id,
         N'Draft Contract Purge',
-        N'Deletes Draft contracts older than 30 days and all their dependent records.',
+        N'Deletes Draft contracts not changed for more than 30 days and all their dependent records.',
         '1900-01-01',
         '1900-01-01',
         @next0300,
@@ -362,6 +384,7 @@ BEGIN
         0,
         0
     );
+    IF @is_identity_scheduler_process = 1 SET IDENTITY_INSERT dbo.scheduler_process OFF;
 END
 
 COMMIT TRAN;

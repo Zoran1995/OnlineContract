@@ -43,10 +43,48 @@ public class ChangeStateModalTests : IClassFixture<WebAppFactory>
     [Fact]
     public async Task SetState_InvalidTransition_Returns400()
     {
-        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("testuser", "Password1");
+        // Item state changes are staff-only; a worker still gets 400 for a transition that is not allowed.
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("worker", "Password1");
         if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
         var resp = await client.PostAsJsonAsync("/api/contracts/items/501/state/set", new { nextStateId = (int)ProductStateInOrder.Rejected });
         Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+    }
+
+    [Fact]
+    public async Task SetState_AsCustomer_Returns403_EvenForOwnContract()
+    {
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("testuser", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+        var resp = await client.PostAsJsonAsync("/api/contracts/items/501/state/set", new { nextStateId = (int)ProductStateInOrder.Accepted });
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+    }
+
+    [Fact]
+    public async Task ModalData_ForAnotherCustomersItem_Returns403()
+    {
+        // Item 501 belongs to contract 500 of testuser (123); testuser2 must not read it.
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("testuser2", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+        var resp = await client.GetAsync("/api/contracts/items/501/state/modal-data");
+        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+    }
+
+    [Fact]
+    public async Task ModalData_AsStaff_ForAnyContract_Returns200()
+    {
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("worker", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+        var resp = await client.GetAsync("/api/contracts/items/501/state/modal-data");
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+    }
+
+    [Fact]
+    public async Task ModalData_UnknownItem_Returns404()
+    {
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("worker", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+        var resp = await client.GetAsync("/api/contracts/items/987654/state/modal-data");
+        Assert.Equal(HttpStatusCode.NotFound, resp.StatusCode);
     }
 
     private static string ExtractCookie(string setCookieHeader, string cookieName)

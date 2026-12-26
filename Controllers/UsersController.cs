@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -18,15 +19,44 @@ namespace OnlineContract.Controllers
 {
     [ApiController]
     [Route("api/users")]
+    [Authorize]
     public class UsersController : ControllerBase
     {
         private readonly AppDbContext _db;
         private readonly IHostEnvironment _env;
         public UsersController(AppDbContext db, IHostEnvironment env) { _db = db; _env = env; }
 
-        [HttpGet]
-        public async Task<IActionResult> List([FromQuery] string? name, [FromQuery] string? email, [FromQuery] string? team, [FromQuery] int page, [FromQuery] int pageSize, [FromQuery] int? userId, [FromQuery] string? sortBy, [FromQuery] string? sortDir)
+        // Audit identity always comes from the auth cookie, never from client-supplied query values.
+        private int ActorId()
         {
+            var id = UserContextHelper.GetCurrentUserId(HttpContext);
+            return id > 0 ? id : 2;
+        }
+
+        private bool CanManageUsers() => UserContextHelper.IsManagerOrAdmin(HttpContext);
+
+        private IActionResult Forbidden(string message) =>
+            StatusCode(StatusCodes.Status403Forbidden, new { success = false, message });
+
+        /// <summary>
+        /// Managers may manage users, but only Administrators may assign the Administrator role
+        /// or change Administrator accounts (otherwise a Manager could take over an admin account).
+        /// Teams (groups) cannot sign in, so their role grants no privileges and is not restricted.
+        /// </summary>
+        private string? ManagerRestriction(bool isGroup, int? currentRoleId, int? requestedRoleId)
+        {
+            if (isGroup || UserContextHelper.IsAdministrator(HttpContext)) return null;
+            if (currentRoleId == (int)UserRole.Administrator)
+                return "Only administrators can change administrator accounts.";
+            if (requestedRoleId == (int)UserRole.Administrator)
+                return "Only administrators can assign the Administrator role.";
+            return null;
+        }
+
+        [HttpGet]
+        public async Task<IActionResult> List([FromQuery] string? name, [FromQuery] string? email, [FromQuery] string? team, [FromQuery] int page, [FromQuery] int pageSize, [FromQuery] string? sortBy, [FromQuery] string? sortDir)
+        {
+            if (!CanManageUsers()) return Forbidden("Only managers and administrators can view users.");
             try
             {
                 var pageIndex = page < 1 ? 1 : page;
@@ -148,12 +178,13 @@ namespace OnlineContract.Controllers
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Users fetch failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Users fetch failed", ex.ToString(), ActorId());
                 return JsonResultHelper.StableJson(_env, new { items = Array.Empty<object>() });
             }
         }
 
         [HttpPost("change-temp-password")]
+        [AllowAnonymous]
         [ProducesResponseType(StatusCodes.Status200OK)]
         public async Task<IActionResult> ChangeTempPassword([FromBody] ChangeTempPasswordDto dto)
         {
@@ -164,6 +195,10 @@ namespace OnlineContract.Controllers
 
                 var u = await _db.AxUsers.FirstOrDefaultAsync(x => x.Code == code && !x.IsDeleted);
                 if (u == null) return JsonResultHelper.StableJson(_env, new { success = false, message = "User not found. Please check your username and try again." });
+
+                // This flow ends with a sign-in, so it must apply the same account rules as Login.
+                if (u.IsGroup) return JsonResultHelper.StableJson(_env, new { success = false, message = AuthController.TeamAccountMessage });
+                if (!u.IsActive) return JsonResultHelper.StableJson(_env, new { success = false, message = AuthController.DeactivatedAccountMessage });
 
                 if (!u.IsTempPassword)
                     return JsonResultHelper.StableJson(_env, new { success = false, message = "This account does not require a password change." });
@@ -214,13 +249,30 @@ namespace OnlineContract.Controllers
         }
 
         [HttpPost]
-        public async Task<IActionResult> Create([FromBody] UserCreateDto dto, [FromQuery] int? userId)
+        public async Task<IActionResult> Create([FromBody] UserCreateDto dto)
         {
+            if (!CanManageUsers()) return Forbidden("Only managers and administrators can create users.");
+            if (dto == null) return StatusCode(StatusCodes.Status400BadRequest);
+            if (!Enum.IsDefined(typeof(UserRole), dto.RoleId))
+                return JsonResultHelper.StableJson(_env, new { success = false, message = "Please select a valid role." });
+            var restriction = ManagerRestriction(dto.IsGroup, null, dto.RoleId);
+            if (restriction != null) return Forbidden(restriction);
             try
             {
                 var code = (dto.Code ?? "").Trim();
                 if (string.IsNullOrEmpty(code))
                     return JsonResultHelper.StableJson(_env, new { success = false, message = "User code is required. Please enter a valid code." });
+
+                var lengthError = FieldLimits.FirstViolation(
+                    (code, FieldLimits.UserCode, "Code"),
+                    (dto.FirstName, FieldLimits.UserFirstName, "First name"),
+                    (dto.LastName, FieldLimits.UserLastName, "Last name"),
+                    (dto.Email, FieldLimits.UserEmail, "Email"),
+                    (dto.City, FieldLimits.UserCity, "City"),
+                    (dto.StreetAddress, FieldLimits.UserStreetAddress, "Street address"),
+                    (dto.PostalCode, FieldLimits.UserPostalCode, "Postal code"));
+                if (lengthError != null)
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = lengthError });
 
                 var exists = await _db.AxUsers.AnyAsync(u => u.Code == code);
                 if (exists)
@@ -271,32 +323,50 @@ namespace OnlineContract.Controllers
                     LastLoginDt = null,
                     Stamp = dto.IsTempPassword ? 1 : 0,
                     Password = dto.IsGroup ? "" : PasswordHelper.HashPassword(dto.Password ?? ""),
-                    InputUserId = userId ?? 2
+                    InputUserId = ActorId()
                 };
 
                 _db.AxUsers.Add(u);
                 await _db.SaveChangesAsync();
-                await LoggerHelper.LogEventAsync(_db, EventType.Information, dto.IsGroup ? "Team created" : "User created", $"Code={u.Code}", userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Information, dto.IsGroup ? "Team created" : "User created", $"Code={u.Code}", ActorId());
                 return JsonResultHelper.StableJson(_env, new { success = true, id = u.Id });
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Create user failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Create user failed", ex.ToString(), ActorId());
                 return JsonResultHelper.StableJson(_env, new { success = false, message = "Failed to create the user. Please try again later." });
             }
         }
 
         [HttpPut("{id}")]
-        public async Task<IActionResult> Update(int id, [FromBody] UserUpdateDto dto, [FromQuery] int? userId)
+        public async Task<IActionResult> Update(int id, [FromBody] UserUpdateDto dto)
         {
+            if (!CanManageUsers()) return Forbidden("Only managers and administrators can update users.");
+            if (dto == null) return StatusCode(StatusCodes.Status400BadRequest);
             try
             {
                 var u = await _db.AxUsers.FirstOrDefaultAsync(x => x.Id == id);
                 if (u == null) return NotFound(new { message = "User not found. Please refresh the list and try again." });
 
+                var restriction = ManagerRestriction(u.IsGroup, u.RoleId, dto.RoleId);
+                if (restriction != null) return Forbidden(restriction);
+                if (dto.RoleId.HasValue && !Enum.IsDefined(typeof(UserRole), dto.RoleId.Value))
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = "Please select a valid role." });
+
+                var lengthError = FieldLimits.FirstViolation(
+                    (dto.Code, FieldLimits.UserCode, "Code"),
+                    (dto.FirstName, FieldLimits.UserFirstName, "First name"),
+                    (dto.LastName, FieldLimits.UserLastName, "Last name"),
+                    (dto.Email, FieldLimits.UserEmail, "Email"),
+                    (dto.City, FieldLimits.UserCity, "City"),
+                    (dto.StreetAddress, FieldLimits.UserStreetAddress, "Street address"),
+                    (dto.PostalCode, FieldLimits.UserPostalCode, "Postal code"));
+                if (lengthError != null)
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = lengthError });
+
                 if (!dto.Stamp.HasValue || dto.Stamp.Value != u.Stamp)
                 {
-                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "User update conflict - stamp mismatch", $"UserId={id}", userId ?? 2);
+                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "User update conflict - stamp mismatch", $"UserId={id}", ActorId());
                     return JsonResultHelper.StableJson(_env, new { success = false, message = $"Your changes to user {id} cannot be saved because another user has changed it. You need to discard your changes and reapply them." });
                 }
 
@@ -417,82 +487,91 @@ namespace OnlineContract.Controllers
                     u.Stamp = u.Stamp + 1;
                 }
                 await _db.SaveChangesAsync();
-                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User updated", $"Code={u.Code}", userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User updated", $"Code={u.Code}", ActorId());
                 return JsonResultHelper.StableJson(_env, new { success = true, message = "User has been updated successfully." });
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Update user failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Update user failed", ex.ToString(), ActorId());
                 return JsonResultHelper.StableJson(_env, new { success = false });
             }
         }
 
         [HttpPost("{id}/deactivate")]
-        public async Task<IActionResult> Deactivate(int id, [FromQuery] int? userId, [FromQuery] int? stamp)
+        public async Task<IActionResult> Deactivate(int id, [FromQuery] int? stamp)
         {
+            if (!CanManageUsers()) return Forbidden("Only managers and administrators can deactivate users.");
             try
             {
                 var u = await _db.AxUsers.FirstOrDefaultAsync(x => x.Id == id);
                 if (u == null) return NotFound(new { message = "User not found. The user may have been removed." });
+                var restriction = ManagerRestriction(u.IsGroup, u.RoleId, null);
+                if (restriction != null) return Forbidden(restriction);
                 if (!stamp.HasValue || stamp.Value != u.Stamp)
                 {
-                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "User deactivate conflict - stamp mismatch", $"UserId={id}", userId ?? 2);
+                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "User deactivate conflict - stamp mismatch", $"UserId={id}", ActorId());
                     return JsonResultHelper.StableJson(_env, new { success = false, message = $"Your changes to user {id} cannot be saved because another user has changed it. You need to discard your changes and reapply them." });
                 }
                 u.IsActive = false;
                 u.Stamp = u.Stamp + 1;
                 await _db.SaveChangesAsync();
-                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User deactivated", $"Code={u.Code}", userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User deactivated", $"Code={u.Code}", ActorId());
                 return Ok(new { success = true, message = "User has been deactivated successfully." });
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Deactivate user failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Deactivate user failed", ex.ToString(), ActorId());
                 return StatusCode(500);
             }
         }
 
         [HttpPost("{id}/activate")]
-        public async Task<IActionResult> Activate(int id, [FromQuery] int? userId, [FromQuery] int? stamp)
+        public async Task<IActionResult> Activate(int id, [FromQuery] int? stamp)
         {
+            if (!CanManageUsers()) return Forbidden("Only managers and administrators can activate users.");
             try
             {
                 var u = await _db.AxUsers.FirstOrDefaultAsync(x => x.Id == id);
                 if (u == null) return NotFound(new { message = "User not found. The user may have been removed." });
+                var restriction = ManagerRestriction(u.IsGroup, u.RoleId, null);
+                if (restriction != null) return Forbidden(restriction);
                 if (!stamp.HasValue || stamp.Value != u.Stamp)
                 {
-                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "User activate conflict - stamp mismatch", $"UserId={id}", userId ?? 2);
+                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "User activate conflict - stamp mismatch", $"UserId={id}", ActorId());
                     return JsonResultHelper.StableJson(_env, new { success = false, message = $"Your changes to user {id} cannot be saved because another user has changed it. You need to discard your changes and reapply them." });
                 }
                 u.IsActive = true;
                 u.Stamp = u.Stamp + 1;
                 await _db.SaveChangesAsync();
-                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User activated", $"Code={u.Code}", userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User activated", $"Code={u.Code}", ActorId());
                 return Ok(new { success = true, message = "User has been activated successfully." });
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Activate user failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Activate user failed", ex.ToString(), ActorId());
                 return StatusCode(500);
             }
         }
 
         [HttpPost("{id}/delete")]
-        public async Task<IActionResult> Delete(int id, [FromQuery] int? userId)
+        public async Task<IActionResult> Delete(int id)
         {
+            if (!CanManageUsers()) return Forbidden("Only managers and administrators can delete users.");
             try
             {
                 var u = await _db.AxUsers.FirstOrDefaultAsync(x => x.Id == id);
                 if (u == null) return NotFound(new { message = "User not found. The user may have been removed." });
+                var restriction = ManagerRestriction(u.IsGroup, u.RoleId, null);
+                if (restriction != null) return Forbidden(restriction);
                 u.IsActive = false;
                 u.IsDeleted = true;
                 await _db.SaveChangesAsync();
-                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User deleted", $"Code={u.Code}", userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Information, "User deleted", $"Code={u.Code}", ActorId());
                 return Ok(new { success = true, message = "User has been deleted successfully." });
             }
             catch (Exception ex)
             {
-                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Delete user failed", ex.ToString(), userId ?? 2);
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Delete user failed", ex.ToString(), ActorId());
                 return StatusCode(500);
             }
         }

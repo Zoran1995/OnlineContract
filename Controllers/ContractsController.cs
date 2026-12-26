@@ -541,6 +541,12 @@ namespace OnlineContract.Controllers
 
                 var provider2 = _db.Database.ProviderName ?? string.Empty;
                 var isSqlite = provider2.IndexOf("Sqlite", StringComparison.OrdinalIgnoreCase) >= 0;
+                // Applies to every provider: the target must be a known state different from the current one
+                // (on SQLite this is also the full transition rule, matching the modal-data fallback list).
+                if (!Enum.IsDefined(typeof(ContractState), nextStateId) || nextStateId == (int)contract.ContractState)
+                {
+                    return JsonResultHelper.StableJson(_env, new { message = "The requested next state is not permitted for the current state." }, StatusCodes.Status400BadRequest);
+                }
                 if (!isSqlite)
                 {
                     var allowed = new HashSet<int>();
@@ -1017,10 +1023,15 @@ namespace OnlineContract.Controllers
             }
         }
 
-        [HttpGet("export")]
+        /// <summary>
+        /// Customer cancellation endpoint - allows customers to cancel their own orders
+        /// that are in Draft, Submitted, InProgress, or Completed states.
+        /// </summary>
+        [HttpPost("{id:int}/cancel")]
         [Authorize]
-        public async Task<IActionResult> Export(string? state, string? name, string? fromDate, string? toDate)
+        public async Task<IActionResult> CancelContract(int id)
         {
+            if (id <= 0) return StatusCode(StatusCodes.Status404NotFound);
             try
             {
                 var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role)?.Value;
@@ -1028,12 +1039,112 @@ namespace OnlineContract.Controllers
                 var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
                 int.TryParse(userIdClaim, out var currentUserId);
                 var isCustomer = roleId == (int)UserRole.Customer;
+                if (!isCustomer) return StatusCode(StatusCodes.Status403Forbidden);
+
+                var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
+                if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
+                if ((contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+
+                // Only allow cancellation for certain states
+                var cancellableStates = new[] { ContractState.Draft, ContractState.Submitted, ContractState.InProgress, ContractState.Completed };
+                if (!cancellableStates.Contains(contract.ContractState))
+                {
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = $"Cannot cancel an order that is already {contract.ContractState}." }, StatusCodes.Status400BadRequest);
+                }
+
+                // Parse cancellation reason from body
+                string reason = string.Empty;
+                try
+                {
+                    var body = await Request.ReadFromJsonAsync<Dictionary<string, object?>>();
+                    if (body != null && body.TryGetValue("reason", out var rawReason))
+                    {
+                        if (rawReason is System.Text.Json.JsonElement jel)
+                        {
+                            reason = jel.ValueKind == System.Text.Json.JsonValueKind.String ? (jel.GetString() ?? string.Empty) : jel.ToString();
+                        }
+                        else
+                        {
+                            reason = rawReason?.ToString() ?? string.Empty;
+                        }
+                        reason = reason.Trim();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "Failed to parse cancel reason", ex.Message, currentUserId);
+                }
+
+                await using var tx = await _db.Database.BeginTransactionAsync();
+
+                var previousState = contract.ContractState;
+                contract.ContractState = ContractState.Cancelled;
+                contract.CancelledDt = DateTime.Now;
+                contract.LastModifiedById = currentUserId;
+                contract.LastUpdatedDt = DateTime.Now;
+                contract.Stamp = contract.Stamp + 1;
+
+                // Create a note with cancellation details
+                var user = await _db.AxUsers.AsNoTracking().FirstOrDefaultAsync(u => u.Id == currentUserId);
+                var userFullName = user != null ? $"{user.FirstName ?? ""} {user.LastName ?? ""}".Trim() : $"User #{currentUserId}";
+                var noteContent = $"Order cancelled by customer ({userFullName}).\n" +
+                                  $"Previous status: {previousState}\n" +
+                                  $"Cancellation date: {DateTime.Now:yyyy-MM-dd HH:mm:ss}\n" +
+                                  $"Reason: {(string.IsNullOrWhiteSpace(reason) ? "No reason provided" : reason)}";
+
+                var note = new Note
+                {
+                    ContractId = id,
+                    Subject = "Order Cancelled",
+                    Comment = noteContent,
+                    InputUserId = currentUserId,
+                    InputDt = DateTime.Now,
+                    LastModifiedById = currentUserId,
+                    LastUpdatedDt = DateTime.Now,
+                    IsMain = false,
+                    IsActive = true,
+                    IsDeleted = false,
+                    Stamp = 0
+                };
+                _db.Notes.Add(note);
+
+                await _db.SaveChangesAsync();
+                await tx.CommitAsync();
+
+                // Log the cancellation event
+                await LoggerHelper.LogEventAsync(
+                    _db,
+                    EventType.Information,
+                    "Contract cancelled by customer",
+                    $"ContractId={id}; PreviousState={previousState}; Reason={(string.IsNullOrWhiteSpace(reason) ? "Not specified" : reason)}",
+                    currentUserId);
+
+                return JsonResultHelper.StableJson(_env, new { success = true, message = "Your order has been cancelled successfully." });
+            }
+            catch (Exception ex)
+            {
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Contract cancellation failed", ex.ToString(), Infrastructure.UserContextHelper.GetCurrentUserId(HttpContext));
+                return StatusCode(StatusCodes.Status500InternalServerError);
+            }
+        }
+
+        [HttpGet("export")]
+        [Authorize]
+        public async Task<IActionResult> Export(string? state, string? name, string? fromDate, string? toDate)
+        {
+            try
+            {
+                var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
+                int.TryParse(userIdClaim, out var currentUserId);
+                // Same rule as CanAccessContract: staff export every contract, everyone else only their own
+                // (previously any non-customer role, e.g. a user without a role, exported all contracts).
+                var isStaff = Infrastructure.UserContextHelper.IsStaff(HttpContext);
 
                 var q =
                     from c in _db.Contracts.AsNoTracking()
                     join u0 in _db.AxUsers.AsNoTracking() on c.InputUserId equals (int?)u0.Id into ug
                     from u in ug.DefaultIfEmpty()
-                    where c.Id > 0 && (!isCustomer || (c.InputUserId ?? 0) == currentUserId)
+                    where c.Id > 0 && (isStaff || (c.InputUserId ?? 0) == currentUserId)
                     select new
                     {
                         c.Id,
@@ -1076,12 +1187,20 @@ namespace OnlineContract.Controllers
                     return needsQuotes ? $"\"{v}\"" : v;
                 }
 
+                // Names are typed by customers; a leading = + - @ (or tab/CR) would make Excel run it as a formula
+                static string CsvText(string? s)
+                {
+                    var v = s ?? "";
+                    if (v.Length > 0 && "=+-@\t\r".IndexOf(v[0]) >= 0) v = "'" + v;
+                    return CsvEscape(v);
+                }
+
                 var sb = new System.Text.StringBuilder();
                 sb.AppendLine("Id,CustomerFullName,Amount,AmtMatched,ContractState,EntryDate");
                 foreach (var r in rows)
                 {
                     sb.Append(CsvEscape(r.Id.ToString())); sb.Append(',');
-                    sb.Append(CsvEscape(r.CustomerFullName)); sb.Append(',');
+                    sb.Append(CsvText(r.CustomerFullName)); sb.Append(',');
                     sb.Append(CsvEscape(r.Amount.ToString())); sb.Append(',');
                     sb.Append(CsvEscape(r.AmtMatched.ToString())); sb.Append(',');
                     sb.Append(CsvEscape(r.ContractState.ToString())); sb.Append(',');

@@ -65,11 +65,17 @@
     if (toggleIcon) toggleIcon.textContent = isActive ? 'block' : 'check_circle';
   }
 
-  async function load() {
+  async function load(options) {
+    const silent = !!(options && options.silent === true);
+    // Keep the selected row across refreshes so the user sees the new state of the item they changed
+    const keepSelectedId = selectedId;
     try {
-      showLoading();
-      selectedId = null;
-      updateActions();
+      if (!silent) {
+        showLoading();
+        // Actions stay disabled while the grid is loading
+        selectedId = null;
+        updateActions();
+      }
       const res = await fetch(`${apiBase}?page=${page}&pageSize=${pageSize}`, { method: 'GET', credentials: 'include', headers: { 'Accept': 'application/json' } });
       if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -81,12 +87,48 @@
         const computedPages = Math.ceil(totalCount / pageSize) || 1;
         totalPages = (Number.isFinite(apiPages) && apiPages > 0) ? apiPages : computedPages;
       }
+      // During a silent refresh the user may have selected another row meanwhile; keep the current selection
+      const wantedId = silent ? selectedId : keepSelectedId;
+      selectedId = (wantedId != null && items.some(x => x.id === wantedId)) ? wantedId : null;
       renderRows();
       renderPager();
       updateActions();
     } catch (err) {
       try { showToast('error', 'Failed to load processes'); } catch {}
-    } finally { hideLoading(); }
+    } finally { if (!silent) hideLoading(); }
+  }
+
+  function isRowRunning(row) {
+    if (!row) return false;
+    if (typeof row.isRunning === 'boolean') return row.isRunning;
+    if (!row.lastStartDt) return false;
+    const start = new Date(row.lastStartDt).getTime();
+    if (!Number.isFinite(start)) return false;
+    if (!row.lastEndDt) return true;
+    const end = new Date(row.lastEndDt).getTime();
+    return !Number.isFinite(end) || end < start;
+  }
+
+  // Follows a run that continues on the server after the Run request returned (HTTP 202).
+  const POLL_INTERVAL_MS = 5000;
+  const POLL_TIMEOUT_MS = 60 * 60 * 1000;
+  // Polls after which a run that never marked the process as started is treated as finished (e.g. it was rejected).
+  const NOT_STARTED_POLLS = 3;
+  async function followBackgroundRun(processId, processName, previousStartDt) {
+    const startedAt = Date.now();
+    let polls = 0;
+    while (Date.now() - startedAt < POLL_TIMEOUT_MS) {
+      await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
+      polls++;
+      await load({ silent: true });
+      const row = items.find(x => x.id === processId);
+      if (!row) return;
+      const startedNow = (row.lastStartDt || null) !== (previousStartDt || null);
+      if (!isRowRunning(row) && (startedNow || polls >= NOT_STARTED_POLLS)) {
+        try { showToast('info', `The '${processName}' process has finished. See the Process Log for the result.`); } catch {}
+        return;
+      }
+    }
   }
 
   function getSortVal(it, key) {
@@ -195,6 +237,15 @@
 
       if (!res.ok) {
         try { showToast('error', data.message || `Failed to run '${processName}'`); } catch {}
+        return;
+      }
+
+      if (res.status === 202 || String(data.status || '').toLowerCase() === 'started') {
+        // Runs in the background on the server: show it as running now and refresh again when it finishes
+        try { showToast('info', data.message || `The '${processName}' process has been started.`); } catch {}
+        const previousStartDt = row.lastStartDt;
+        await load();
+        followBackgroundRun(row.id, processName, previousStartDt);
         return;
       }
 

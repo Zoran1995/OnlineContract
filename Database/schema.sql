@@ -17,13 +17,25 @@ GO
 USE [OnlineContract];
 GO
 
+/* Filtered indexes, indexes on computed columns and DML against those tables require
+   ANSI_NULLS and QUOTED_IDENTIFIER ON. Functions, triggers and procedures also capture both
+   settings when they are created. sqlcmd starts with QUOTED_IDENTIFIER OFF (unless -I is used),
+   so set them explicitly for the whole script. */
+SET ANSI_NULLS ON;
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+
 /* 1. Functions (must come first) */
-CREATE OR ALTER FUNCTION [dbo].[GetLocalTime]()
+-- GetLocalTime is referenced by DEFAULT constraints, so it cannot be altered once the tables exist
+-- (ALTER fails with error 3729 on every re-run): create it only when it is missing.
+IF OBJECT_ID(N'dbo.GetLocalTime', N'FN') IS NULL
+    EXEC(N'CREATE FUNCTION [dbo].[GetLocalTime]()
 RETURNS datetime2
 AS
 BEGIN
-    RETURN CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Central European Standard Time' AS datetime2);
-END;
+    RETURN CAST(SYSDATETIMEOFFSET() AT TIME ZONE ''Central European Standard Time'' AS datetime2);
+END;');
 GO
 
 /* 2. DDL: create tables in dependency order */
@@ -128,6 +140,7 @@ BEGIN
         [written_off_dt] [datetime2](0) NOT NULL,
         [rejected_dt] [datetime2](0) NOT NULL,
         [cancelled_dt] [datetime2](0) NOT NULL,
+        [refunded_dt] [datetime2](0) NOT NULL,
         [amount] [decimal](18, 2) NOT NULL,
         [amt_matched] [decimal](18, 2) NOT NULL,
         CONSTRAINT [PK_contract] PRIMARY KEY CLUSTERED ([contract_id] ASC)
@@ -151,6 +164,8 @@ BEGIN
         DEFAULT (CONVERT([datetime2](0),'1900-01-01T00:00:00')) FOR [rejected_dt];
     ALTER TABLE [dbo].[contract] ADD  CONSTRAINT [DF_contract_cancelled_dt]
         DEFAULT (CONVERT([datetime2](0),'1900-01-01T00:00:00')) FOR [cancelled_dt];
+    ALTER TABLE [dbo].[contract] ADD  CONSTRAINT [DF_contract_refunded_dt]
+        DEFAULT (CONVERT([datetime2](0),'1900-01-01T00:00:00')) FOR [refunded_dt];
     ALTER TABLE [dbo].[contract] ADD  CONSTRAINT [DF_contract_amount]  DEFAULT ((0)) FOR [amount];
     ALTER TABLE [dbo].[contract] ADD  CONSTRAINT [DF_contract_amt_matched]  DEFAULT ((0)) FOR [amt_matched];
 
@@ -231,9 +246,7 @@ BEGIN
         FOREIGN KEY([contract_id]) REFERENCES [dbo].[contract] ([contract_id]);
     ALTER TABLE [dbo].[contract_det] CHECK CONSTRAINT [FK_contract_det_contract];
 
-    ALTER TABLE [dbo].[contract_det]  WITH CHECK ADD CONSTRAINT [FK_contract_det_product_variant]
-        FOREIGN KEY([product_variant_id]) REFERENCES [dbo].[product_variant] ([product_variant_id]);
-    ALTER TABLE [dbo].[contract_det] CHECK CONSTRAINT [FK_contract_det_product_variant];
+    -- FK_contract_det_product_variant is added after dbo.product_variant is created (section 2.9)
 
     ALTER TABLE [dbo].[contract_det]  WITH CHECK ADD CONSTRAINT [FK_contract_det_input_user]
         FOREIGN KEY([input_user_id]) REFERENCES [dbo].[ax_user] ([ax_user_id]);
@@ -481,6 +494,15 @@ BEGIN
 END
 GO
 
+/* contract_det (2.4) is created before product_variant, so its FK to product_variant is added here */
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys
+               WHERE name = N'FK_contract_det_product_variant' AND parent_object_id = OBJECT_ID(N'dbo.contract_det'))
+BEGIN
+    ALTER TABLE [dbo].[contract_det]  WITH CHECK ADD CONSTRAINT [FK_contract_det_product_variant]
+        FOREIGN KEY([product_variant_id]) REFERENCES [dbo].[product_variant] ([product_variant_id]);
+END
+GO
+
 /* 2.10 store */
 IF OBJECT_ID(N'dbo.store', N'U') IS NULL
 BEGIN
@@ -623,6 +645,13 @@ BEGIN
         CHECK ([contract_id] IS NOT NULL OR [product_id] IS NOT NULL);
     ALTER TABLE [dbo].[note] CHECK CONSTRAINT [CK_note_Target];
 END
+GO
+
+/* Notes are read and deleted by contract (contract notes, Draft Contract Purge and the FK check when a contract is
+   deleted); without this index every one of those scans the whole note table. Added separately so existing
+   databases get it too. */
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_note_contract' AND object_id = OBJECT_ID(N'dbo.note'))
+    CREATE INDEX [IX_note_contract] ON [dbo].[note] ([contract_id]);
 GO
 
 /* 2.13 password_reset_token */
@@ -959,14 +988,6 @@ BEGIN
 END;
 GO
 
-CREATE OR ALTER FUNCTION [dbo].[GetLocalTime]()
-RETURNS datetime2
-AS
-BEGIN
-    RETURN CAST(SYSDATETIMEOFFSET() AT TIME ZONE 'Central European Standard Time' AS datetime2);
-END;
-
-
 CREATE OR ALTER FUNCTION [dbo].[fn_event_logs]
 (
     @EventTypeId INT,
@@ -1047,6 +1068,25 @@ RETURN
 );
 GO
 
+-- Next states for a contract item (used by the item state workflow, ContractItemWorkflowService)
+CREATE OR ALTER FUNCTION dbo.ufn_item_next_state_names
+(
+    @from_state_id INT
+)
+RETURNS TABLE
+AS
+RETURN
+(
+    SELECT
+        ns.next_state_id,
+        ls.value AS next_state_name
+    FROM dbo.ufn_contract_next_state_ids(@from_state_id) AS ns
+    JOIN dbo.lookup_set AS ls
+        ON ls.lookup_set_id = ns.next_state_id
+       AND ls.set_name = N'ProductStateInOrder'
+);
+GO
+
 /* 4. Triggers */
 IF OBJECT_ID(N'dbo.trg_stores_touch', N'TR') IS NOT NULL
     DROP TRIGGER dbo.trg_stores_touch;
@@ -1109,6 +1149,13 @@ GO
 
 /* 6. Stored Procedures */
 
+-- A procedure keeps the ANSI_NULLS / QUOTED_IDENTIFIER values that were active when it was created.
+-- With QUOTED_IDENTIFIER OFF every DELETE on dbo.contract fails (filtered indexes), so always set both here.
+SET ANSI_NULLS ON;
+GO
+SET QUOTED_IDENTIFIER ON;
+GO
+
 -- Batch delete draft contracts with dependent rows (Draft Contract Purge)
 CREATE OR ALTER PROCEDURE [dbo].[usp_DeleteDraftContractsBatch]
     @ContractIds dbo.ContractIdList READONLY,
@@ -1117,7 +1164,10 @@ CREATE OR ALTER PROCEDURE [dbo].[usp_DeleteDraftContractsBatch]
 AS
 BEGIN
     SET NOCOUNT ON;
-    SET XACT_ABORT OFF; -- allow per-row continue on error
+    -- ON: an error dooms only the current contract's transaction (rolled back in CATCH, the loop continues with the
+    -- next contract), and a client cancel or command timeout rolls the transaction back instead of leaving it open
+    -- on the connection (with OFF the caller's next statements ran inside it and were rolled back later).
+    SET XACT_ABORT ON;
 
     DECLARE @contract_id INT;
     DECLARE @error_message NVARCHAR(4000);

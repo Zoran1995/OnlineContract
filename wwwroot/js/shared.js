@@ -853,7 +853,7 @@ function ensureNotificationUI() {
         const roleFromClaims = parseInt((claimVal('role') || claimVal('ClaimTypes.Role') || '0'), 10) || 0;
         const role = roleFromServer || roleFromClaims || 0;
         const code = data?.name || claimVal('name') || claimVal('ClaimTypes.Name') || '';
-        return { isAuthenticated: isAuth, userId: uid ? parseInt(uid, 2) : 2, roleId: role, code };
+        return { isAuthenticated: isAuth, userId: uid ? parseInt(uid, 10) : 2, roleId: role, code };
       } catch { return { isAuthenticated: false, code: '', roleId: 0 }; }
     };
 
@@ -1265,28 +1265,25 @@ function ensureNotificationUI() {
 
     // Shared logout helper: call server logout, clear client state, optionally set pending toast, then redirect
     async function _oc_performLogout(showPendingToast = true) {
+      // Prevent re-entrancy: if already logging out, do nothing
+      if (window._oc_isLoggingOut) return;
+      window._oc_isLoggingOut = true;
+
       try {
-        if (window._oc_isLoggingOut) return; // prevent re-entrancy
-        window._oc_isLoggingOut = true;
+        // Immediately clear lastActivityTs to prevent interval from triggering again
+        try { localStorage.removeItem('lastActivityTs'); } catch { }
+        try { localStorage.removeItem('isLoggedIn'); } catch { }
+
         // Notify server to clear auth cookie/session
         try { await fetch('/api/logout', { method: 'POST', credentials: 'include', headers: { 'Accept': 'application/json' } }); } catch { }
 
-        // Optionally set a pending toast message to show after redirect
-        if (showPendingToast) {
-          try {
-            sessionStorage.setItem('pendingToast', JSON.stringify({ type: 'warning', message: 'You have been logged out due to 30 minutes of inactivity. Please log in again to continue.' }));
-          } catch { }
-        }
-
-        // Clear client-side auth and notification state
+        // Clear remaining client-side auth and notification state
         try {
           const currentKey = _oc_getNotificationKey();
           try { localStorage.removeItem(currentKey); } catch { }
           window.notifications = [];
           try { updateNotificationBell(); } catch { }
-          localStorage.removeItem('isLoggedIn');
           localStorage.removeItem('userId');
-          localStorage.removeItem('lastActivityTs');
           localStorage.removeItem('roleId');
           localStorage.removeItem('code');
           localStorage.removeItem('username');
@@ -1294,11 +1291,21 @@ function ensureNotificationUI() {
         } catch { }
 
         try { updateNavbarAuth({ isAuthenticated: false, roleId: 0, code: '' }); } catch { }
-        // Redirect to login page
-        try { window.location.href = '/login?mode=login'; } catch { }
-      } finally {
-        window._oc_isLoggingOut = false;
+
+        // Set a pending toast message to show after redirect (before redirect so it persists)
+        if (showPendingToast) {
+          try {
+            sessionStorage.setItem('pendingToast', JSON.stringify({ type: 'warning', message: 'You have been logged out due to 30 minutes of inactivity. Please log in again to continue.' }));
+          } catch { }
+        }
+
+        // Redirect to login page - use replace to prevent back button returning to protected page
+        try { window.location.replace('/login?mode=login'); } catch { try { window.location.href = '/login?mode=login'; } catch { } }
+      } catch {
+        // On any error, still try to redirect
+        try { window.location.replace('/login?mode=login'); } catch { try { window.location.href = '/login?mode=login'; } catch { } }
       }
+      // Note: don't reset _oc_isLoggingOut as we're redirecting anyway
     }
 
     const markActivity = () => {
@@ -2185,9 +2192,9 @@ function ensureAdminChangeStoreModal() {
         const payload = {
           Name: document.getElementById('storeName')?.value || '',
           Address: document.getElementById('storeAddress')?.value || '',
-          Phone_Number: document.getElementById('storePhone')?.value || '',
+          PhoneNumber: document.getElementById('storePhone')?.value || '',
           Email: document.getElementById('storeEmail')?.value || '',
-          Working_Hours: hoursStr
+          WorkingHours: hoursStr
         };
         const hiddenHours = document.getElementById('storeHours');
         if (hiddenHours) hiddenHours.value = hoursStr;

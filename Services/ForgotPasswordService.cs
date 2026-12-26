@@ -5,15 +5,49 @@ using OnlineContract.Models;
 
 namespace OnlineContract.Services
 {
-    public class ForgotPasswordService
+    /// <summary>
+    /// Handles forgot-password requests with rate limiting, token generation, and email sending.
+    /// </summary>
+    public class ForgotPasswordService : IForgotPasswordService
     {
         private readonly IConfiguration _config;
-        public ForgotPasswordService(IConfiguration config)
+        private readonly AppDbContext _db;
+        private readonly IMemoryCache _cache;
+        private readonly IEmailService _emailService;
+
+        public ForgotPasswordService(
+            IConfiguration config,
+            AppDbContext db,
+            IMemoryCache cache,
+            IEmailService emailService)
         {
             _config = config;
+            _db = db;
+            _cache = cache;
+            _emailService = emailService;
         }
 
-        public async Task<(int StatusCode, string Message)> HandleAsync(AppDbContext db, string rawEmail, string ip, IMemoryCache cache, OnlineContract.Services.IEmailService emailService)
+        /// <inheritdoc />
+        public Task<(int StatusCode, string Message)> HandleAsync(string rawEmail, string ip)
+            => HandleAsyncInternal(_db, rawEmail, ip, _cache, _emailService);
+
+        /// <summary>
+        /// Legacy method signature for backward compatibility with existing tests.
+        /// </summary>
+        public Task<(int StatusCode, string Message)> HandleAsync(
+            AppDbContext db,
+            string rawEmail,
+            string ip,
+            IMemoryCache cache,
+            IEmailService emailService)
+            => HandleAsyncInternal(db, rawEmail, ip, cache, emailService);
+
+        private async Task<(int StatusCode, string Message)> HandleAsyncInternal(
+            AppDbContext db,
+            string rawEmail,
+            string ip,
+            IMemoryCache cache,
+            IEmailService emailService)
         {
             // Normalize and validate
             var email = (rawEmail ?? "").Trim();

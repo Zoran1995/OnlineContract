@@ -79,4 +79,20 @@ public class WebAppFactory : WebApplicationFactory<OnlineContract.Controllers.Pr
 
         return (client, authPair);
     }
+
+    /// <summary>
+    /// Creates an authenticated HttpClient for a customer user.
+    /// Returns the client with auth cookie already set, the auth cookie string, and the user ID.
+    /// </summary>
+    public async Task<(HttpClient client, string? authCookie, int userId)> CreateCustomerClientAsync()
+    {
+        var (client, authCookie) = await CreateAuthenticatedClientAsync("testuser", "Password1");
+        // Set the cookie on the client for subsequent requests
+        if (!string.IsNullOrEmpty(authCookie))
+        {
+            client.DefaultRequestHeaders.Add("Cookie", authCookie);
+        }
+        // testuser has ID 123 from TestDataSeeder
+        return (client, authCookie, 123);
+    }
 }

@@ -33,7 +33,13 @@ namespace OnlineContract.Tests
         }
 
         private ForgotPasswordService CreateService(IConfiguration? cfg = null)
-            => new ForgotPasswordService(cfg ?? BuildConfig());
+        {
+            // Create with required parameters; tests use legacy HandleAsync overload that accepts db/cache/emailService
+            var db = CreateDb();
+            var cache = new MemoryCache(new MemoryCacheOptions());
+            var mailer = new Mock<IEmailService>().Object;
+            return new ForgotPasswordService(cfg ?? BuildConfig(), db, cache, mailer);
+        }
 
         [Theory]
         [InlineData(null)]

@@ -24,6 +24,7 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> List([FromQuery] int? contractId, [FromQuery] int? productId, [FromQuery] string? q, [FromQuery] int page = 1, [FromQuery] int pageSize = 10, [FromQuery] string? sortBy = null, [FromQuery] string? sortDir = null)
         {
+            if (!UserContextHelper.IsStaff(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
             try
             {
                 var pageIndex = page < 1 ? 1 : page;
@@ -138,6 +139,7 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> GetOne(int id)
         {
+            if (!UserContextHelper.IsStaff(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
             if (id <= 0) return JsonResultHelper.StableJson(_env, new { message = "Note not found." }, StatusCodes.Status404NotFound);
             try
             {
@@ -176,12 +178,16 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> Create(Dtos.NoteCreateSimpleDto dto)
         {
+            if (!UserContextHelper.IsStaff(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
             try
             {
                 var subject = (dto.Subject ?? "").Trim();
                 var comment = (dto.Comment ?? "").Trim();
                 if (string.IsNullOrWhiteSpace(subject) || string.IsNullOrWhiteSpace(comment))
                     return JsonResultHelper.StableJson(_env, new { success = false, message = "Both Subject and Comment are required." }, StatusCodes.Status400BadRequest);
+                var subjectError = FieldLimits.FirstViolation((subject, FieldLimits.NoteSubject, "Subject"));
+                if (subjectError != null)
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = subjectError }, StatusCodes.Status400BadRequest);
 
                 bool hasContract = dto.ContractId.HasValue && dto.ContractId.Value > 0;
                 bool hasProduct = dto.ProductId.HasValue && dto.ProductId.Value > 0;
@@ -231,7 +237,7 @@ namespace OnlineContract.Controllers
                     var pPid = new Microsoft.Data.SqlClient.SqlParameter("@pPid", System.Data.SqlDbType.Int) { Value = (object?)dto.ProductId ?? DBNull.Value };
                     var pCid = new Microsoft.Data.SqlClient.SqlParameter("@pCid", System.Data.SqlDbType.Int) { Value = (object?)dto.ContractId ?? DBNull.Value };
                     var pComment = new Microsoft.Data.SqlClient.SqlParameter("@pComment", System.Data.SqlDbType.NVarChar, -1) { Value = (object)comment };
-                    var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, 255) { Value = (object)subject };
+                    var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, FieldLimits.NoteSubject) { Value = (object)subject };
                     var pActive = new Microsoft.Data.SqlClient.SqlParameter("@pActive", System.Data.SqlDbType.Int) { Value = ((dto.IsActive ?? true) ? 1 : 0) };
                     var pUid = new Microsoft.Data.SqlClient.SqlParameter("@pUid", System.Data.SqlDbType.Int) { Value = uid };
                     await _db.Database.ExecuteSqlRawAsync(sql, pPid, pCid, pComment, pSubject, pActive, pUid);
@@ -255,7 +261,12 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> UpdateSimple(int id, Dtos.NoteCreateSimpleDto dto)
         {
+            if (!UserContextHelper.IsStaff(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
             if (id <= 0) return JsonResultHelper.StableJson(_env, new { message = "Note not found. Please verify the note ID and try again." }, StatusCodes.Status404NotFound);
+            if (dto == null) return JsonResultHelper.StableJson(_env, new { success = false, message = "Invalid request payload." }, StatusCodes.Status400BadRequest);
+            var subjectError = FieldLimits.FirstViolation((dto.Subject, FieldLimits.NoteSubject, "Subject"));
+            if (subjectError != null)
+                return JsonResultHelper.StableJson(_env, new { success = false, message = subjectError }, StatusCodes.Status400BadRequest);
             try
             {
                 var n = await _db.Notes.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
@@ -324,7 +335,7 @@ namespace OnlineContract.Controllers
                 {
                     var updSql = $@"UPDATE dbo.note SET comment = @pComment, subject = @pSubject, contract_id = @pContract, product_id = @pProduct, is_main = @pMain, is_active = @pIsActive, last_modified_by_id = @pUid, last_updated_dt = @pNow WHERE note_id = @pNid;";
                     var pComment = new Microsoft.Data.SqlClient.SqlParameter("@pComment", System.Data.SqlDbType.NVarChar, -1) { Value = (object)(newComment ?? string.Empty) };
-                    var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, 250) { Value = (object)(newSubject ?? string.Empty) };
+                    var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, FieldLimits.NoteSubject) { Value = (object)(newSubject ?? string.Empty) };
                     var pContract = new Microsoft.Data.SqlClient.SqlParameter("@pContract", System.Data.SqlDbType.Int) { Value = (object?)newContractId ?? DBNull.Value };
                     var pProduct = new Microsoft.Data.SqlClient.SqlParameter("@pProduct", System.Data.SqlDbType.Int) { Value = (object?)newProductId ?? DBNull.Value };
                     var pUid = new Microsoft.Data.SqlClient.SqlParameter("@pUid", System.Data.SqlDbType.Int) { Value = uid };

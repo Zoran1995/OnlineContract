@@ -1,9 +1,6 @@
-using System;
-using System.Linq;
-using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using OnlineContract.Data;
 using OnlineContract.Infrastructure;
@@ -21,13 +18,15 @@ namespace OnlineContract.Controllers
         private readonly IHostEnvironment _env;
         private readonly IEomReportService _eomReportService;
         private readonly IDraftContractPurgeService _draftPurgeService;
+        private readonly OnlineContract.Services.IBackgroundProcessRunner _processRunner;
 
-        public ProcessesController(AppDbContext db, IHostEnvironment env, IEomReportService eomReportService, IDraftContractPurgeService draftPurgeService)
+        public ProcessesController(AppDbContext db, IHostEnvironment env, IEomReportService eomReportService, IDraftContractPurgeService draftPurgeService, OnlineContract.Services.IBackgroundProcessRunner processRunner)
         {
             _db = db;
             _env = env;
             _eomReportService = eomReportService;
             _draftPurgeService = draftPurgeService;
+            _processRunner = processRunner;
         }
 
         private bool CanManageProducts() => Infrastructure.UserContextHelper.CanManageProducts(HttpContext);
@@ -270,36 +269,42 @@ namespace OnlineContract.Controllers
                         });
                     }
 
-                    await LoggerHelper.LogEventAsync(_db, EventType.Information,
-                        $"[Scheduler] {processName} - Manual execution triggered by user ID {CurrentUserId()}.",
-                        null, CurrentUserId());
-
                     var request = new DraftContractPurgeRequest
                     {
                         Mode = DraftPurgeMode.Manual,
                         TriggeredByUserId = CurrentUserId()
                     };
 
-                    var result = await _draftPurgeService.ExecuteAsync(request, ct);
-
-                    // Build completion message based on status
-                    var completionMessage = result.Status switch
+                    // The purge can take minutes (one transaction per contract), so it runs in the background:
+                    // it is not cancelled when the browser closes or the request times out.
+                    var started = _processRunner.TryStart(DraftContractPurgeService.ProcessName, async (services, token) =>
                     {
-                        DraftPurgeStatus.Successful => $"The '{processName}' process completed successfully. Deleted: {result.DeletedCount} contracts.",
-                        DraftPurgeStatus.Warning => $"The '{processName}' process completed with warnings. Deleted: {result.DeletedCount}, Failed: {result.FailedCount}.",
-                        DraftPurgeStatus.SuccessfulNothingProcessed => $"The '{processName}' process completed. No draft contracts older than 30 days found.",
-                        _ => result.ErrorMessage ?? $"The '{processName}' process failed."
-                    };
-
-                    return Ok(new
+                        var purgeService = services.GetRequiredService<IDraftContractPurgeService>();
+                        await purgeService.ExecuteAsync(request, token);
+                    });
+                    if (!started)
                     {
-                        success = result.Success,
+                        await LoggerHelper.LogEventAsync(_db, EventType.Warning,
+                            $"[Scheduler] {processName} - Manual execution BLOCKED by user ID {CurrentUserId()}. " +
+                            "Reason: A run started from this server is still in progress.",
+                            null, CurrentUserId());
+                        return Conflict(new
+                        {
+                            success = false,
+                            message = $"The '{processName}' process cannot be started because another run is already in progress or pending. Please wait until the current run finishes."
+                        });
+                    }
+
+                    await LoggerHelper.LogEventAsync(_db, EventType.Information,
+                        $"[Scheduler] {processName} - Manual execution triggered by user ID {CurrentUserId()}.",
+                        null, CurrentUserId());
+
+                    return StatusCode(StatusCodes.Status202Accepted, new
+                    {
+                        success = true,
                         processName = processName,
-                        status = result.Status.ToString(),
-                        deletedCount = result.DeletedCount,
-                        failedCount = result.FailedCount,
-                        duration = result.Duration.TotalSeconds,
-                        message = completionMessage
+                        status = "Started",
+                        message = $"The '{processName}' process has been started in the background. The Processes grid shows when it finishes; details are in the Process Log and Event Log."
                     });
                 }
 

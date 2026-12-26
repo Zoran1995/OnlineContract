@@ -8,6 +8,10 @@
   let selectedId = null;
   let sortBy = null;
   let sortDir = 'asc';
+  // Filters of the last search; the grid is refreshed with them after a task is changed
+  let lastFilters = null;
+  // Approval requests (refund / write-off) cannot be rewritten: their comments carry the requested amount
+  let openTaskIsApproval = false;
 
   const filterTaskId = document.getElementById('filterTaskId');
   const filterContractId = document.getElementById('filterContractId');
@@ -75,12 +79,22 @@
     } catch {}
   }
 
-  async function search(skipValidation = false){
+  function readFilters(){
+    return {
+      taskId: (filterTaskId.value || '').trim(),
+      contractId: (filterContractId?.value || '').trim(),
+      priorityId: (filterPriority.value || '').trim(),
+      statusId: (filterStatus.value || '').trim()
+    };
+  }
+
+  async function search(skipValidation = false, filters = null){
     // Require at least one filter (unless auto-search from URL params)
-    const idVal = (filterTaskId.value || '').trim();
-    const cVal = (filterContractId?.value || '').trim();
-    const pr = (filterPriority.value || '').trim();
-    const st = (filterStatus.value || '').trim();
+    const f = filters || readFilters();
+    const idVal = f.taskId;
+    const cVal = f.contractId;
+    const pr = f.priorityId;
+    const st = f.statusId;
     if (!skipValidation && !idVal && !cVal && !pr && !st) {
       try { showToast('warning', 'Please enter at least one search criteria.'); } catch {}
       return;
@@ -102,10 +116,35 @@
       items = Array.isArray(data.items) ? data.items : [];
       totalPages = Number(data.totalPages || 0);
       totalCount = Number(data.totalCount || items.length);
+      lastFilters = f;
       renderRows(); renderPager(); updateActions();
     } catch (err) {
       try { showToast('error', 'Search failed'); } catch {}
     } finally { hideLoading(); }
+  }
+
+  // Reloads the grid (same filters, page and sort) so it shows the new state of a changed task, and keeps it selected.
+  async function refreshGrid(keepTaskId){
+    const filters = lastFilters || readFilters();
+    await search(true, filters);
+    if (!items.length && totalCount > 0){
+      // The page shown before no longer exists (the changed task was the only row on it and no longer matches the
+      // filters); the pager already moved `page` to the last existing page, so load that one.
+      page = Math.max(1, Math.min(page, totalPages || 1));
+      await search(true, filters);
+    }
+    if (keepTaskId != null && items.some(x => x.id === keepTaskId)) selectedId = keepTaskId;
+    renderRows(); updateActions();
+  }
+
+  async function readErrorMessage(res, fallback){
+    try {
+      const d = await res.json();
+      if (d && typeof d.message === 'string' && d.message.trim()) return d.message;
+    } catch {}
+    if (res.status === 403 || res.status === 404) return 'The task was not found or you are not allowed to change it.';
+    if (res.status === 409) return 'This status change is not allowed for the current task status.';
+    return fallback;
   }
 
   function renderRows(){
@@ -145,6 +184,9 @@
       taskModalTitle.textContent = `Task ${d.id}`;
       tSubject.value = d.subject || '';
       tComments.value = d.comments || '';
+      openTaskIsApproval = !!d.isApprovalTask;
+      tComments.readOnly = openTaskIsApproval;
+      tComments.title = openTaskIsApproval ? 'The details of an approval request cannot be changed.' : '';
       if (tPrioritySel) { const opts = Array.from(tPrioritySel.querySelectorAll('option')); const match = opts.find(o => Number(o.value) === Number(d.priority)); if (match) { tPrioritySel.value = match.value; } }
       if (tStatusLbl) tStatusLbl.textContent = d.statusText || '';
       tEntryDate.value = d.entryDate || '';
@@ -189,13 +231,8 @@
         if (autoOpen && items.length > 0) {
           // Select the first item (should be the one we searched for)
           selectedId = items[0].id;
+          renderRows();
           updateActions();
-          // Highlight the row
-          const tbody = document.querySelector('#grid tbody');
-          const rows = tbody?.querySelectorAll('tr');
-          rows?.forEach(r => r.classList.remove('table-row-selected'));
-          const firstRow = tbody?.querySelector('tr');
-          if (firstRow) firstRow.classList.add('table-row-selected');
           // Open the modal
           openModal();
         }
@@ -248,12 +285,23 @@
     tSave?.addEventListener('click', async (e) => {
       e.preventDefault();
       if (!selectedId) { try { showToast('warning','Select a task first.'); } catch {} return; }
+      const taskId = selectedId;
       try {
-        const payload = { PriorityId: Number(tPrioritySel?.value || '0') || null, Comments: (tComments?.value || '').trim() };
-        const res = await fetch(`${apiBase}/${encodeURIComponent(selectedId)}`, { method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload) });
+        const payload = {
+          PriorityId: Number(tPrioritySel?.value || '0') || null,
+          // null leaves the comments unchanged (approval requests cannot be rewritten)
+          Comments: openTaskIsApproval ? null : (tComments?.value || '').trim()
+        };
+        const res = await fetch(`${apiBase}/${encodeURIComponent(taskId)}`, { method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload) });
         if (res.status === 401){ window.location.href = '/login?mode=login'; return; }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        if (!res.ok) {
+          // The modal stays open so the user does not lose the entered values
+          try { showToast('error', await readErrorMessage(res, 'Failed to save task.')); } catch {}
+          return;
+        }
+        try { modal.close(); } catch {}
         try { showToast('info','Task has been saved.'); } catch {}
+        await refreshGrid(taskId);
       } catch { try { showToast('error','Failed to save task.'); } catch {} }
     });
 
@@ -286,25 +334,18 @@
         const payload = { nextStatusId: nextId, comment: (tsComment?.value || '').trim() };
         const res = await fetch(`${apiBase}/${encodeURIComponent(taskIdToUpdate)}/status`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload) });
         if (res.status === 401){ window.location.href = '/login?mode=login'; return; }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const data = await res.json();
-        // Update status label and grid
+        if (!res.ok) {
+          // Both modals stay open and show why the change was rejected (e.g. a failed refund)
+          try { showToast('error', await readErrorMessage(res, 'Failed to update status.')); } catch {}
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
         if (tStatusLbl) tStatusLbl.textContent = String(data.newStatusName || '');
-        try { showToast('info','Status updated.'); } catch {}
+        // The status change is final, so both the status modal and the task modal are closed
         try { statusModal.close(); } catch {}
-        // Reload grid row details to reflect changes, then restore selection
-        await search();
-        selectedId = taskIdToUpdate;
-        updateActions();
-        // Re-highlight the row in the grid
-        const rows = tbody?.querySelectorAll('tr');
-        rows?.forEach(r => {
-          r.classList.remove('active');
-          const cells = r.querySelectorAll('td');
-          if (cells.length > 0 && String(cells[0].textContent) === String(taskIdToUpdate)) {
-            r.classList.add('active');
-          }
-        });
+        try { modal.close(); } catch {}
+        try { showToast('info','Status updated.'); } catch {}
+        await refreshGrid(taskIdToUpdate);
       } catch { try { showToast('error','Failed to update status.'); } catch {} }
     });
   });

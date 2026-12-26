@@ -1,1 +1,0 @@
-// DTO moved to Dtos/ClientErrorDto.cs (namespace OnlineContract.Dtos)

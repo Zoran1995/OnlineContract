@@ -43,6 +43,7 @@
     /* Price slider */
     .price-slider {
       -webkit-appearance: none;
+      appearance: none;
       height: 8px;
       background: linear-gradient(90deg, #e8e2ff 0%, #7a62ff 100%);
       border-radius: 4px;
@@ -431,6 +432,11 @@
 
       const PLACEHOLDER_IMAGE = '/resources/images/no-image.svg';
 
+      // Product names, comments, sizes and colors are entered by staff and must be rendered as text
+      function escapeHtml(value) {
+        return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+      }
+
       // Image modal functions
       window.openImageModal = function(src) {
         modalImage.src = src;
@@ -460,12 +466,12 @@
 
           filterSize.innerHTML = '<option value="">All Sizes</option>';
           (data.sizes || []).forEach(s => {
-            filterSize.innerHTML += `<option value="${s}">${s}</option>`;
+            filterSize.innerHTML += `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`;
           });
 
           filterColor.innerHTML = '<option value="">All Colors</option>';
           (data.colors || []).forEach(c => {
-            filterColor.innerHTML += `<option value="${c}">${c}</option>`;
+            filterColor.innerHTML += `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`;
           });
 
           const minP = Math.floor(data.minPrice || 0);
@@ -562,11 +568,10 @@
 
           const price = Number(item.minAmount || 0).toLocaleString('sr-RS', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
           const productName = item.productName || 'Product';
-          const escapedName = productName.replace(/"/g, '&quot;');
 
           card.innerHTML = `
-            <div class="img-container" onclick="openImageModal('${imgSrc}')">
-              <img src="${imgSrc}" alt="${escapedName}" 
+            <div class="img-container">
+              <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(productName)}" 
                    class="w-full aspect-square object-cover" loading="lazy" 
                    onerror="this.onerror=null; this.src='${PLACEHOLDER_IMAGE}';" />
               <div class="img-overlay">
@@ -574,22 +579,24 @@
               </div>
             </div>
             <div class="p-6">
-              <h3 class="text-xl font-bold text-gray-800 mb-2 line-clamp-2">${productName}</h3>
-              <p class="text-sm text-gray-500 mb-4 line-clamp-2 min-h-[40px]">${item.mainComment || 'Quality kids clothing'}</p>
+              <h3 class="text-xl font-bold text-gray-800 mb-2 line-clamp-2">${escapeHtml(productName)}</h3>
+              <p class="text-sm text-gray-500 mb-4 line-clamp-2 min-h-[40px]">${escapeHtml(item.mainComment || 'Quality kids clothing')}</p>
               <div class="flex items-center justify-between">
                 <div>
                   <span class="text-sm font-semibold text-gray-500 uppercase tracking-wide">Starting from</span>
                   <span class="text-2xl font-extrabold text-purple-600 block">${price} <span class="text-base font-bold">RSD</span></span>
                 </div>
                 <button class="btn-cart btn-add-to-cart" 
-                        data-product-id="${item.productId}" 
-                        data-product-name="${escapedName}"
-                        data-photo-file="${item.photoFileName || ''}">
+                        data-product-id="${escapeHtml(item.productId)}" 
+                        data-product-name="${escapeHtml(productName)}"
+                        data-photo-file="${escapeHtml(item.photoFileName || '')}">
                   <span class="material-icons">shopping_cart</span>
                 </button>
               </div>
             </div>
           `;
+          // Bound in JS (not an inline onclick) so a file name with a quote cannot break out of the handler
+          card.querySelector('.img-container')?.addEventListener('click', () => openImageModal(imgSrc));
 
           grid.appendChild(card);
         });

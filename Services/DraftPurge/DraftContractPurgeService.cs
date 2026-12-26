@@ -26,7 +26,7 @@ namespace OnlineContract.Services.DraftPurge
 
     /// <summary>
     /// Service that orchestrates the Draft Contract Purge process.
-    /// Deletes Draft contracts older than 30 days and all their dependent records.
+    /// Deletes Draft contracts that have not been changed for more than 30 days, with all their dependent records.
     /// </summary>
     public class DraftContractPurgeService : IDraftContractPurgeService
     {
@@ -37,6 +37,10 @@ namespace OnlineContract.Services.DraftPurge
         private const int SystemUserId = 2;
         private const int BatchSize = 5000;
         private const int DaysOld = 30;
+
+        // Makes "is it running? -> mark started" atomic between the scheduler and a manual run in this app instance,
+        // otherwise both could pass the running check before either marks the process as started.
+        private static readonly SemaphoreSlim StartGate = new(1, 1);
 
         public DraftContractPurgeService(
             AppDbContext db,
@@ -52,6 +56,8 @@ namespace OnlineContract.Services.DraftPurge
             var result = new DraftContractPurgeResult { Success = true };
             int? taskId = null;
             SchedulerProcess? process = null;
+            // True once this run has marked the process as started; only then may it finalize the process/task.
+            var runStarted = false;
 
             var initiatedByUserId = request.Mode == DraftPurgeMode.Scheduled
                 ? SystemUserId
@@ -59,26 +65,36 @@ namespace OnlineContract.Services.DraftPurge
 
             try
             {
-                // Get or update scheduler process with concurrency lock
-                process = await GetSchedulerProcessWithLockAsync(ct);
-                if (process == null)
+                await StartGate.WaitAsync(ct);
+                try
                 {
-                    result.Success = false;
-                    result.ErrorMessage = "Scheduler process not found.";
-                    return result;
-                }
+                    // Get or update scheduler process with concurrency lock
+                    process = await GetSchedulerProcessWithLockAsync(ct);
+                    if (process == null)
+                    {
+                        result.Success = false;
+                        result.ErrorMessage = "Scheduler process not found.";
+                        return result;
+                    }
 
-                // Check if already running
-                if (IsProcessRunning(process))
+                    // Check if already running. The other run owns the process record, so this one must not touch it.
+                    if (IsProcessRunning(process))
+                    {
+                        result.Success = false;
+                        result.ErrorMessage = "Process is already running.";
+                        SendAlreadyRunningNotification(initiatedByUserId);
+                        return result;
+                    }
+
+                    // Mark process as started
+                    await UpdateProcessOnStartAsync(process, ct);
+                    runStarted = true;
+                    result.Started = true;
+                }
+                finally
                 {
-                    result.Success = false;
-                    result.ErrorMessage = "Process is already running.";
-                    SendAlreadyRunningNotification(initiatedByUserId);
-                    return result;
+                    StartGate.Release();
                 }
-
-                // Mark process as started
-                await UpdateProcessOnStartAsync(process, ct);
 
                 // Create task with Started status
                 taskId = await CreateTaskAsync(initiatedByUserId, ct);
@@ -96,57 +112,75 @@ namespace OnlineContract.Services.DraftPurge
                 }
 
                 // Execute the purge in batches
-                await ExecutePurgeAsync(result, initiatedByUserId, ct);
+                await ExecutePurgeAsync(result, initiatedByUserId, taskId, ct);
             }
             catch (Exception ex)
             {
                 result.Success = false;
-                result.ErrorMessage = ex.Message;
+                // Application shutdown cancels the running batch: the contract being deleted is rolled back and
+                // the remaining drafts are deleted by the next run.
+                result.ErrorMessage = ct.IsCancellationRequested ? InterruptedMessage : ex.Message;
                 await LogEventAsync(EventType.Error,
-                    $"Draft Contract Purge failed: {ex.Message}",
+                    $"Draft Contract Purge failed: {result.ErrorMessage}",
                     ex.ToString(), initiatedByUserId, ct);
             }
             finally
             {
                 result.Duration = DateTime.Now - startTime;
 
-                // Update task status
-                if (taskId.HasValue)
+                if (runStarted)
                 {
-                    var taskStatusId = await GetTaskStatusIdAsync(result.Status, ct);
-                    await UpdateTaskAsync(taskId.Value, taskStatusId, ct);
-                }
+                    // Finalization must happen even when the run was cancelled, otherwise the process stays "running"
+                    // forever and blocks every later run, so it does not use the (possibly cancelled) token.
+                    var noCancel = CancellationToken.None;
+                    await DiscardOpenTransactionAsync();
 
-                // Update scheduler process
-                if (process != null)
-                {
-                    await UpdateProcessOnFinishAsync(process, ct);
-                }
-
-                // Log summary
-                await LogEventAsync(EventType.Information,
-                    $"Successfully processed: {result.DeletedCount}",
-                    null, initiatedByUserId, ct);
-                await LogEventAsync(result.FailedCount > 0 ? EventType.Warning : EventType.Information,
-                    $"Unsuccessfully processed: {result.FailedCount}",
-                    null, initiatedByUserId, ct);
-
-                // Log completion
-                var statusStr = result.Status.ToString();
-                var durationFmt = DateRangeHelper.FormatDuration(result.Duration);
-                await LogEventAsync(
-                    result.Status switch
+                    // Update task status
+                    if (taskId.HasValue)
                     {
-                        DraftPurgeStatus.Successful => EventType.Information,
-                        DraftPurgeStatus.SuccessfulNothingProcessed => EventType.Information,
-                        DraftPurgeStatus.Warning => EventType.Warning,
-                        _ => EventType.Error
-                    },
-                    $"Draft Contract Purge completed with status: {statusStr}. Duration: {durationFmt}.",
-                    null, initiatedByUserId, ct);
+                        var taskStatusId = await GetTaskStatusIdAsync(result.Status, noCancel);
+                        await UpdateTaskAsync(taskId.Value, taskStatusId, noCancel);
+                    }
 
-                // Send completion notification
-                SendCompletionNotification(initiatedByUserId, result);
+                    // Update scheduler process
+                    if (process != null)
+                    {
+                        await UpdateProcessOnFinishAsync(process, noCancel);
+                    }
+
+                    // Log summary
+                    await LogEventAsync(EventType.Information,
+                        $"Successfully processed: {result.DeletedCount}",
+                        null, initiatedByUserId, noCancel);
+                    await LogEventAsync(result.FailedCount > 0 ? EventType.Warning : EventType.Information,
+                        $"Unsuccessfully processed: {result.FailedCount}",
+                        null, initiatedByUserId, noCancel);
+
+                    // Log completion
+                    var statusStr = result.Status.ToString();
+                    var durationFmt = DateRangeHelper.FormatDuration(result.Duration);
+                    await LogEventAsync(
+                        result.Status switch
+                        {
+                            DraftPurgeStatus.Successful => EventType.Information,
+                            DraftPurgeStatus.SuccessfulNothingProcessed => EventType.Information,
+                            DraftPurgeStatus.Warning => EventType.Warning,
+                            DraftPurgeStatus.Cancelled => EventType.Warning,
+                            _ => EventType.Error
+                        },
+                        $"Draft Contract Purge completed with status: {statusStr}. Duration: {durationFmt}.",
+                        null, initiatedByUserId, noCancel);
+
+                    // Send completion notification
+                    SendCompletionNotification(initiatedByUserId, result);
+                }
+                else if (!result.Success)
+                {
+                    // Nothing was started (already running, process missing or failed before start).
+                    await LogEventAsync(EventType.Warning,
+                        $"Draft Contract Purge was not started: {result.ErrorMessage}",
+                        null, initiatedByUserId, CancellationToken.None);
+                }
             }
 
             return result;
@@ -177,15 +211,27 @@ namespace OnlineContract.Services.DraftPurge
                             && t.AssignedToUserId == SystemUserId, ct);
         }
 
-        private async Task ExecutePurgeAsync(DraftContractPurgeResult result, int userId, CancellationToken ct)
+        private async Task ExecutePurgeAsync(DraftContractPurgeResult result, int userId, int? taskId, CancellationToken ct)
         {
+            await EnsureDeleteProcedureSettingsAsync(ct);
+
             // Resolve Draft state ID
             var draftStateId = await GetLookupIdAsync("ContractState", "Draft", ct) ?? (int)ContractState.Draft;
 
+            // Keyset paging by contract_id: contracts that could not be deleted are not selected again,
+            // so the loop always ends (previously a failing contract was retried forever).
+            var afterContractId = 0;
             while (!ct.IsCancellationRequested)
             {
+                // Cancel on the Processes / Process Log page sets this run's task to Cancelled; stop between batches.
+                if (taskId.HasValue && await IsTaskCancelledAsync(taskId.Value, ct))
+                {
+                    result.Cancelled = true;
+                    break;
+                }
+
                 // Get batch of candidate contract IDs using sargable query
-                var candidateIds = await GetPurgeCandidatesAsync(draftStateId, ct);
+                var candidateIds = await GetPurgeCandidatesAsync(draftStateId, afterContractId, ct);
 
                 if (candidateIds.Count == 0)
                     break;
@@ -195,21 +241,92 @@ namespace OnlineContract.Services.DraftPurge
 
                 result.DeletedCount += deleted;
                 result.FailedCount += failed;
+                afterContractId = candidateIds[^1];
 
                 // Note: Individual contract deletions are logged in the stored procedure
             }
+
+            if (ct.IsCancellationRequested && !result.Cancelled)
+            {
+                // Application shutdown: the remaining drafts are left for the next run
+                result.Success = false;
+                result.ErrorMessage = InterruptedMessage;
+            }
         }
 
-        private async Task<List<int>> GetPurgeCandidatesAsync(int draftStateId, CancellationToken ct)
+        private const string InterruptedMessage =
+            "The run was interrupted because the application is shutting down. The remaining drafts will be deleted by the next run.";
+
+        /// <summary>
+        /// A batch interrupted by a cancel or command timeout could leave the current contract's transaction open on
+        /// this connection; the finalization would then run inside it and be rolled back later (the process would stay
+        /// "running" and block every later run). Roll such a transaction back first.
+        /// </summary>
+        private async Task DiscardOpenTransactionAsync()
         {
-            // Use raw SQL for sargable date comparison using DB function
+            try
+            {
+                if (!_db.Database.IsSqlServer()) return;
+                var connection = _db.Database.GetDbConnection();
+                if (connection.State != ConnectionState.Open) return;
+                using var command = connection.CreateCommand();
+                command.CommandText = "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;";
+                await command.ExecuteNonQueryAsync(CancellationToken.None);
+            }
+            catch
+            {
+                // A broken connection is not reused; closing it ends its session and any open transaction
+                try { await _db.Database.CloseConnectionAsync(); } catch { }
+            }
+        }
+
+        private async Task<bool> IsTaskCancelledAsync(int taskId, CancellationToken ct)
+        {
+            var cancelledId = await GetLookupIdAsync("TaskStatus", "Cancelled", ct) ?? (int)Helpers.TaskStatus.Cancelled;
+            return await _db.Tasks.AsNoTracking().AnyAsync(t => t.Id == taskId && t.Status == cancelledId, ct);
+        }
+
+        /// <summary>
+        /// A stored procedure keeps the QUOTED_IDENTIFIER / ANSI_NULLS values it was created with. If it was created
+        /// with either OFF (e.g. by sqlcmd without -I), SQL Server rejects its DELETE on dbo.contract (filtered indexes)
+        /// with an unclear error, so fail fast with a message that says how to fix it.
+        /// </summary>
+        private async Task EnsureDeleteProcedureSettingsAsync(CancellationToken ct)
+        {
+            if (!_db.Database.IsSqlServer()) return;
+
+            var connection = _db.Database.GetDbConnection();
+            if (connection.State != ConnectionState.Open)
+                await connection.OpenAsync(ct);
+
+            using var command = connection.CreateCommand();
+            command.CommandText = @"
+                SELECT OBJECTPROPERTY(OBJECT_ID(N'dbo.usp_DeleteDraftContractsBatch'), 'ExecIsQuotedIdentOn'),
+                       OBJECTPROPERTY(OBJECT_ID(N'dbo.usp_DeleteDraftContractsBatch'), 'ExecIsAnsiNullsOn')";
+            using var reader = await command.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct) || reader.IsDBNull(0))
+                throw new InvalidOperationException("Stored procedure dbo.usp_DeleteDraftContractsBatch does not exist. Run Database/schema.sql.");
+
+            var quotedIdentifierOn = Convert.ToInt32(reader.GetValue(0)) == 1;
+            var ansiNullsOn = !reader.IsDBNull(1) && Convert.ToInt32(reader.GetValue(1)) == 1;
+            if (!quotedIdentifierOn || !ansiNullsOn)
+                throw new InvalidOperationException(
+                    "Stored procedure dbo.usp_DeleteDraftContractsBatch was created with QUOTED_IDENTIFIER or ANSI_NULLS OFF, " +
+                    "so SQL Server rejects its DELETE statements. Re-run Database/schema.sql to recreate it with the correct settings.");
+        }
+
+        private async Task<List<int>> GetPurgeCandidatesAsync(int draftStateId, int afterContractId, CancellationToken ct)
+        {
+            // A draft is purged when it has not been changed for more than 30 days
+            // (last change = last_updated_dt, or input_dt when the draft was never changed).
             var sql = @"
                 SELECT TOP (@BatchSize) c.contract_id
                 FROM dbo.contract c
                 WHERE c.is_active = 1
                   AND c.is_deleted = 0
                   AND c.contract_state = @DraftStateId
-                  AND c.input_dt < DATEADD(DAY, -@DaysOld, dbo.GetLocalTime())
+                  AND c.contract_id > @AfterContractId
+                  AND COALESCE(c.last_updated_dt, c.input_dt) < DATEADD(DAY, -@DaysOld, dbo.GetLocalTime())
                 ORDER BY c.contract_id ASC";
 
             var connection = _db.Database.GetDbConnection();
@@ -222,6 +339,7 @@ namespace OnlineContract.Services.DraftPurge
             command.CommandText = sql;
             command.Parameters.Add(new SqlParameter("@BatchSize", BatchSize));
             command.Parameters.Add(new SqlParameter("@DraftStateId", draftStateId));
+            command.Parameters.Add(new SqlParameter("@AfterContractId", afterContractId));
             command.Parameters.Add(new SqlParameter("@DaysOld", DaysOld));
 
             using var reader = await command.ExecuteReaderAsync(ct);
@@ -305,19 +423,21 @@ namespace OnlineContract.Services.DraftPurge
             return process.LastEndDt.Value.Year < 1901 || process.LastEndDt < process.LastStartDt;
         }
 
+        // The process entity is tracked, so only the changed columns are written. Update() wrote back every column
+        // from the start of the run, e.g. re-activating a process that an administrator deactivated meanwhile.
         private async Task UpdateProcessOnStartAsync(SchedulerProcess process, CancellationToken ct)
         {
+            if (_db.Entry(process).State == EntityState.Detached) _db.SchedulerProcesses.Attach(process);
             process.LastStartDt = DateTime.Now;
             process.LastEndDt = null;
-            _db.SchedulerProcesses.Update(process);
             await _db.SaveChangesAsync(ct);
         }
 
         private async Task UpdateProcessOnFinishAsync(SchedulerProcess process, CancellationToken ct)
         {
+            if (_db.Entry(process).State == EntityState.Detached) _db.SchedulerProcesses.Attach(process);
             process.LastEndDt = DateTime.Now;
             process.NextRunDt = GetNextRunAt0300(DateTime.Now);
-            _db.SchedulerProcesses.Update(process);
             await _db.SaveChangesAsync(ct);
         }
 
@@ -377,6 +497,7 @@ namespace OnlineContract.Services.DraftPurge
                 DraftPurgeStatus.Warning => ("Warning", (int)Helpers.TaskStatus.Warning),
                 DraftPurgeStatus.Failed => ("Failed", (int)Helpers.TaskStatus.Failed),
                 DraftPurgeStatus.SuccessfulNothingProcessed => ("Successful Nothing Processed", (int)Helpers.TaskStatus.SuccessfulNothingProcessed),
+                DraftPurgeStatus.Cancelled => ("Cancelled", (int)Helpers.TaskStatus.Cancelled),
                 _ => ("Failed", (int)Helpers.TaskStatus.Failed)
             };
 
@@ -441,6 +562,10 @@ namespace OnlineContract.Services.DraftPurge
                 DraftPurgeStatus.Warning => (
                     "Process Completed with Warnings",
                     $"The '{ProcessName}' process completed with warnings. Deleted: {result.DeletedCount}, Failed: {result.FailedCount}. See Event Log for details.",
+                    NotificationType.Warning),
+                DraftPurgeStatus.Cancelled => (
+                    "Process Cancelled",
+                    $"The '{ProcessName}' process was cancelled. Deleted before cancellation: {result.DeletedCount} contracts.",
                     NotificationType.Warning),
                 _ => (
                     "Process Failed",

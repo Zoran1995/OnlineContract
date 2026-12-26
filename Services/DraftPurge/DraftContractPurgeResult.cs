@@ -31,12 +31,24 @@ namespace OnlineContract.Services.DraftPurge
         public TimeSpan Duration { get; set; }
 
         /// <summary>
+        /// True once this run marked the process as started. False when it was rejected before starting
+        /// (e.g. another run is in progress), in which case it did not touch the process or create a task.
+        /// </summary>
+        public bool Started { get; set; }
+
+        /// <summary>
+        /// True when a user cancelled the run (Processes or Process Log page); it stopped between batches.
+        /// </summary>
+        public bool Cancelled { get; set; }
+
+        /// <summary>
         /// Final status of the process.
         /// </summary>
         public DraftPurgeStatus Status
         {
             get
             {
+                if (Cancelled) return DraftPurgeStatus.Cancelled;
                 if (!Success) return DraftPurgeStatus.Failed;
                 if (DeletedCount == 0 && FailedCount == 0) return DraftPurgeStatus.SuccessfulNothingProcessed;
                 if (FailedCount > 0 && DeletedCount > 0) return DraftPurgeStatus.Warning;
@@ -51,6 +63,7 @@ namespace OnlineContract.Services.DraftPurge
         Successful,
         Warning,
         Failed,
-        SuccessfulNothingProcessed
+        SuccessfulNothingProcessed,
+        Cancelled
     }
 }

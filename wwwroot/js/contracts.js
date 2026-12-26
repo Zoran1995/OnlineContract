@@ -67,9 +67,9 @@
     const matched = Number(row.amtMatched || 0);
     const amountsMatch = Math.abs(amt - matched) < 0.000001;
     const stateText = String(row.contractStateText || row.contractState || '').trim().toLowerCase();
-    const allowedStates = new Set(['cancelled','returned','rejected','written off']);
-    const isAllowedState = allowedStates.has(stateText);
-    btnRefund.disabled = !(amountsMatch && isAllowedState);
+    // Only allow refund for Cancelled contracts that are fully allocated
+    const isCancelled = stateText === 'cancelled';
+    btnRefund.disabled = !(amountsMatch && isCancelled);
   }
   function updateExportState() {
     // Keep the navbar export button always enabled; show a warning on click when grid is empty
@@ -384,10 +384,60 @@
         updateTotal(Number(amtEl.value || 0));
       });
 
-      dlg.querySelector('#refundOk')?.addEventListener('click', () => {
+      dlg.querySelector('#refundOk')?.addEventListener('click', async () => {
         const errors = validateRefund();
         if (errors.length) { try { showToast('error', errors.join('\n')); } catch {} return; }
-        try { showToast('info', 'Refund submission is not implemented yet.'); } catch {}
+        
+        const amtEl = dlg.querySelector('#refundAmount');
+        const amount = Number(amtEl?.value || 0);
+        
+        try {
+          // First, get the payment ID for this contract
+          const paymentRes = await fetch(`/api/payments/by-contract/${selectedId}`, { 
+            method: 'GET', 
+            credentials: 'include',
+            headers: { 'Accept': 'application/json' }
+          });
+          if (paymentRes.status === 401) { window.location.href = '/login?mode=login'; return; }
+          if (!paymentRes.ok) {
+            const errData = await paymentRes.json().catch(() => ({}));
+            showToast('error', errData.message || 'Failed to get payment information.');
+            return;
+          }
+          const paymentData = await paymentRes.json();
+          if (!paymentData.success) {
+            showToast('error', paymentData.message || 'No payment found for this contract.');
+            return;
+          }
+          
+          // Now submit the refund
+          const refundRes = await fetch(`/api/payments/${paymentData.paymentId}/refund`, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ amount: amount })
+          });
+          if (refundRes.status === 401) { window.location.href = '/login?mode=login'; return; }
+          const refundData = await refundRes.json().catch(() => ({}));
+          
+          if (refundRes.ok && refundData.success) {
+            try { showToast('info', refundData.message || 'Refund processed successfully.'); } catch {}
+            try { dlg.close(); } catch {}
+            // Refresh the list and keep the refunded contract selected so its new state is visible
+            const refundedId = selectedId;
+            await load();
+            if (refundedId != null && items.some(x => x.id === refundedId)) {
+              selectedId = refundedId;
+              renderRows();
+              updateOpenState();
+              updateRefundState();
+            }
+          } else {
+            showToast('error', refundData.message || 'Refund failed. Please try again.');
+          }
+        } catch (err) {
+          showToast('error', 'An error occurred while processing the refund.');
+        }
       });
 
       return dlg;

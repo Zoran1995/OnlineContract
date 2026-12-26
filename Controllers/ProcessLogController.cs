@@ -1,9 +1,4 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Linq.Expressions;
-using System.Security.Claims;
-using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
@@ -51,12 +46,11 @@ namespace OnlineContract.Controllers
             string? sortBy = null,
             string? sortDir = null)
         {
-            // Only managers and administrators can access this endpoint
-            var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role || c.Type.EndsWith("/role", StringComparison.OrdinalIgnoreCase))?.Value;
-            if (!int.TryParse(roleClaim, out var roleId) || (roleId != 7 && roleId != 8))
-            {
-                return StatusCode(403, new { error = "Access denied" });
-            }
+            if (!UserContextHelper.IsManagerOrAdmin(HttpContext))
+                return ResponseHelper.AccessDenied(_env);
+
+            // page <= 0 produced a negative OFFSET (HTTP 500) and pageSize was unbounded
+            (page, pageSize) = PaginationHelper.Normalize(page, pageSize);
 
             // Query tasks that are process-related (subject matches known process names)
             var q = _db.Tasks.AsNoTracking()
@@ -128,10 +122,10 @@ namespace OnlineContract.Controllers
                 status = t.Status,
                 statusText = MapStatus(t.Status),
                 initiatedBy = t.InitiatedByUserId == 2 ? "System" : (userCodes.TryGetValue(t.InitiatedByUserId, out var code) ? code : "Unknown"),
-                entryDate = t.InputDt.ToString("yyyy-MM-dd HH:mm:ss")
+                entryDate = ResponseHelper.FormatDateTime(t.InputDt)
             }).ToList();
 
-            var totalPages = (int)Math.Ceiling(totalCount / (double)pageSize);
+            var totalPages = PaginationHelper.CalculateTotalPages(totalCount, pageSize);
             return JsonResultHelper.StableJson(_env, new { items, totalPages, totalCount });
         }
 
@@ -161,12 +155,8 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> Cancel(int taskId, CancellationToken ct)
         {
-            // Only managers and administrators can access this endpoint
-            var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role || c.Type.EndsWith("/role", StringComparison.OrdinalIgnoreCase))?.Value;
-            if (!int.TryParse(roleClaim, out var roleId) || (roleId != 7 && roleId != 8))
-            {
-                return StatusCode(403, new { error = "Access denied" });
-            }
+            if (!UserContextHelper.IsManagerOrAdmin(HttpContext))
+                return ResponseHelper.AccessDenied(_env);
 
             try
             {

@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.EntityFrameworkCore;
 using OnlineContract.Data;
+using OnlineContract.Dtos;
 using OnlineContract.Infrastructure;
 using OnlineContract.Helpers;
 using OnlineContract.Services;
@@ -23,12 +24,20 @@ namespace OnlineContract.Controllers
         private readonly IConfiguration _cfg;
         private readonly IWspayClient _wspClient;
         private readonly IPaymentService _paymentSvc;
+        private readonly IRefundService _refundSvc;
 
-        public PaymentsController(AppDbContext db, IHostEnvironment env, IConfiguration cfg, IWspayClient wspClient, IPaymentService paymentSvc)
+        internal const int WebhookMaxClockSkewSeconds = 300;
+
+        public PaymentsController(AppDbContext db, IHostEnvironment env, IConfiguration cfg, IWspayClient wspClient, IPaymentService paymentSvc, IRefundService refundSvc)
         {
-            _db = db; _env = env; _cfg = cfg; _wspClient = wspClient; _paymentSvc = paymentSvc;
+            _db = db; _env = env; _cfg = cfg; _wspClient = wspClient; _paymentSvc = paymentSvc; _refundSvc = refundSvc;
         }
 
+        /// <summary>
+        /// Legacy generic payment webhook. Because it marks a contract as paid, the caller must sign
+        /// "contractId|status|timestamp" with HMAC-SHA256 using Payments:WSPay:WebhookSecret, and the
+        /// Unix timestamp must be within <see cref="WebhookMaxClockSkewSeconds"/> of server time (replay protection).
+        /// </summary>
         [HttpPost("webhook")]
         public async Task<IActionResult> Webhook()
         {
@@ -36,10 +45,30 @@ namespace OnlineContract.Controllers
             {
                 var payload = await Request.ReadFromJsonAsync<Dictionary<string, object?>>();
                 if (payload == null) return StatusCode(StatusCodes.Status400BadRequest);
-                var status = (payload.TryGetValue("status", out var s) ? (s?.ToString() ?? "") : "").Trim().ToLowerInvariant();
+                string Field(string key) => payload.TryGetValue(key, out var v) ? (v?.ToString() ?? "").Trim() : "";
+
+                var secret = _cfg["Payments:WSPay:WebhookSecret"] ?? string.Empty;
+                if (string.IsNullOrEmpty(secret))
+                {
+                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "Payment webhook rejected - webhook secret is not configured", string.Empty, 2);
+                    return StatusCode(StatusCodes.Status503ServiceUnavailable);
+                }
+
+                var cidRaw = Field("contractId");
+                var statusRaw = Field("status");
+                var tsRaw = Field("timestamp");
+                var canonical = $"{cidRaw}|{statusRaw}|{tsRaw}";
+                var freshTimestamp = long.TryParse(tsRaw, out var ts)
+                    && Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - ts) <= WebhookMaxClockSkewSeconds;
+                if (!freshTimestamp || !WspayClient.VerifyHmacSignature(Field("signature"), canonical, secret))
+                {
+                    await LoggerHelper.LogEventAsync(_db, EventType.Warning, "Payment webhook rejected - invalid signature or timestamp", $"ContractId={cidRaw}", 2);
+                    return StatusCode(StatusCodes.Status401Unauthorized);
+                }
+
+                var status = statusRaw.ToLowerInvariant();
                 if (status != "success") return Ok(new { ignored = true });
-                if (!payload.TryGetValue("contractId", out var cidObj)) return StatusCode(StatusCodes.Status400BadRequest);
-                if (!int.TryParse(cidObj?.ToString(), out var contractId) || contractId <= 0) return StatusCode(StatusCodes.Status400BadRequest);
+                if (!int.TryParse(cidRaw, out var contractId) || contractId <= 0) return StatusCode(StatusCodes.Status400BadRequest);
 
                 var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == contractId && !c.IsDeleted);
                 if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
@@ -67,6 +96,36 @@ namespace OnlineContract.Controllers
             var p = await _db.Payments.AsNoTracking().FirstOrDefaultAsync(x => x.ExternalOrderId == reference);
             if (p == null) return JsonResultHelper.StableJson(_env, new { status = "Unknown" });
             return JsonResultHelper.StableJson(_env, new { status = p.Status, contractId = p.ContractId });
+        }
+
+        /// <summary>
+        /// Get the successful payment for a contract (used for refunds).
+        /// </summary>
+        [HttpGet("by-contract/{contractId}")]
+        public async Task<IActionResult> GetByContract(int contractId)
+        {
+            var userId = UserContextHelper.TryGetUserId(HttpContext);
+            if (!userId.HasValue)
+                return StatusCode(StatusCodes.Status401Unauthorized, new { success = false, message = "Unauthorized" });
+
+            var roleId = UserContextHelper.GetRoleId(HttpContext);
+            if (roleId < 6 || roleId > 8)
+                return StatusCode(StatusCodes.Status403Forbidden, new { success = false, message = "Only workers, managers, and admins can view payment details" });
+
+            var payment = await _db.Payments.AsNoTracking()
+                .Where(p => p.ContractId == contractId && (p.Status == "Succeeded" || p.Status == "Completed" || p.Status == "Success"))
+                .OrderByDescending(p => p.PaymentId)
+                .FirstOrDefaultAsync();
+
+            if (payment == null)
+                return JsonResultHelper.StableJson(_env, new { success = false, message = "No successful payment found for this contract" });
+
+            return JsonResultHelper.StableJson(_env, new
+            {
+                success = true,
+                paymentId = payment.PaymentId,
+                amount = payment.AmountGross
+            });
         }
 
         [HttpPost("wspay/callback")]
@@ -167,6 +226,49 @@ namespace OnlineContract.Controllers
             {
                 await LoggerHelper.LogEventAsync(_db, EventType.Error, "Mock WSPay callback failed", ex.ToString(), 2);
                 return StatusCode(500);
+            }
+        }
+
+        /// <summary>
+        /// Process a refund for a payment. Workers may require approval based on configured rules.
+        /// </summary>
+        /// <param name="id">Payment ID</param>
+        /// <param name="request">Refund request with amount or percentage</param>
+        [HttpPost("{id}/refund")]
+        public async Task<IActionResult> Refund(int id, [FromBody] RefundRequestDto request, CancellationToken ct)
+        {
+            try
+            {
+                var userId = UserContextHelper.TryGetUserId(HttpContext);
+                if (!userId.HasValue)
+                    return StatusCode(StatusCodes.Status401Unauthorized, new { success = false, message = "Unauthorized" });
+
+                var roleId = UserContextHelper.GetRoleId(HttpContext);
+                
+                // roleId 6 = Employee/Worker, 7 = Manager, 8 = Admin
+                if (roleId < 6 || roleId > 8)
+                {
+                    return StatusCode(StatusCodes.Status403Forbidden, new { success = false, message = "Only workers, managers, and admins can process refunds" });
+                }
+
+                // Pass the user role for logging purposes - approval rules apply to all users based on thresholds
+                var userRole = roleId == 6 ? "worker" : (roleId == 7 ? "manager" : "admin");
+
+                var result = await _refundSvc.ProcessRefundAsync(id, request, userId.Value, userRole, ct);
+
+                if (result.Success)
+                {
+                    return JsonResultHelper.StableJson(_env, result);
+                }
+                else
+                {
+                    return StatusCode(StatusCodes.Status400BadRequest, result);
+                }
+            }
+            catch (Exception ex)
+            {
+                await LoggerHelper.LogEventAsync(_db, EventType.Error, "Refund processing failed", $"PaymentId={id}; Error={ex}", 2);
+                return StatusCode(500, new { success = false, message = "An error occurred while processing the refund" });
             }
         }
     }

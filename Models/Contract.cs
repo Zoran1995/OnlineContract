@@ -41,6 +41,9 @@ namespace OnlineContract.Models
         [Column("cancelled_dt")]
         public DateTime? CancelledDt { get; set; } = new DateTime(1900, 01, 01);
 
+        [Column("refunded_dt")]
+        public DateTime? RefundedDt { get; set; } = new DateTime(1900, 01, 01);
+
         [Column("amount")]
         public decimal Amount { get; set; }
 

@@ -202,13 +202,13 @@ namespace OnlineContract.Data
             {
                 entity.ToTable("password_reset_token", "dbo");
                 entity.HasKey(e => e.Id).HasName("PK_password_reset_token");
-                entity.Property(e => e.Id).HasColumnName("id");
+                entity.Property(e => e.Id).HasColumnName("password_reset_token_id");
                 entity.Property(e => e.Token).HasColumnName("token").HasMaxLength(200);
                 entity.Property(e => e.UserId).HasColumnName("user_id");
                 entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(50);
                 entity.Property(e => e.Email).HasColumnName("email").HasMaxLength(150);
                 entity.Property(e => e.CreatedDt).HasColumnName("created_dt");
-                entity.Property(e => e.ExpiryDt).HasColumnName("expiry_dt");
+                entity.Property(e => e.ExpiryDt).HasColumnName("expires_dt");
                 entity.Property(e => e.IsUsed).HasColumnName("is_used");
                 entity.Property(e => e.UsedDt).HasColumnName("used_dt");
             });
