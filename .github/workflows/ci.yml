@@ -1,0 +1,330 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main, 'release/*']
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels its outdated run; every push to develop or main gets its own run.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  NUGET_XMLDOC_MODE: skip
+  # Safety floors on top of the per-run checks (every discovered test must run and pass). They catch tests that
+  # disappear together with their discovery, e.g. a test project dropped from the solution. Raise them as tests grow.
+  MIN_DOTNET_TESTS: '387'
+  MIN_JS_TESTS: '21'
+
+jobs:
+  dotnet:
+    name: .NET tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONLINECONTRACT_REQUIRE_SQLSERVER: 'true'
+      RESULTS_DIR: ci-results/dotnet
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Start SQL Server 2022
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sa_password="Ci-$(openssl rand -hex 16)-Aa1!"
+          echo "::add-mask::$sa_password"
+          echo "SA_PASSWORD=$sa_password" >> "$GITHUB_ENV"
+          echo "ONLINECONTRACT_TEST_SQLSERVER=Server=localhost,1433;User Id=sa;Password=$sa_password;TrustServerCertificate=True;Connect Timeout=30" >> "$GITHUB_ENV"
+          # Test databases inherit the server collation, so it matches the development SQL Server.
+          docker run --detach --name mssql \
+            --env ACCEPT_EULA=Y --env MSSQL_PID=Developer --env MSSQL_COLLATION=Latin1_General_CI_AS \
+            --env "MSSQL_SA_PASSWORD=$sa_password" \
+            --publish 1433:1433 mcr.microsoft.com/mssql/server:2022-latest
+
+      - name: Set up .NET 9
+        uses: actions/setup-dotnet@v6
+        env:
+          # A private install folder keeps the runner's preinstalled newer SDKs off PATH.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Check .NET SDK
+        run: |
+          dotnet --list-sdks
+          version="$(dotnet --version)"
+          [[ "$version" == 9.* ]] || { echo "::error::Expected a .NET 9 SDK, got $version."; exit 1; }
+
+      - name: Restore
+        run: dotnet restore OnlineContract.sln
+
+      - name: Build
+        run: dotnet build OnlineContract.sln --configuration Release --no-restore
+
+      - name: Wait for SQL Server
+        timeout-minutes: 5
+        run: |
+          for attempt in $(seq 1 60); do
+            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$SA_PASSWORD" -Q "SELECT 1" > /dev/null 2>&1; then
+              echo "SQL Server is ready (attempt $attempt)."
+              exit 0
+            fi
+            sleep 3
+          done
+          docker logs mssql
+          echo "::error::SQL Server did not become ready."
+          exit 1
+
+      - name: Discover tests
+        run: |
+          set -euo pipefail
+          # Every test project in the repository must be in the solution, because the solution is what gets built and tested.
+          mapfile -t test_projects < <(git ls-files -z -- '*.csproj' '*.fsproj' '*.vbproj' \
+            | xargs -0 -r grep -liE 'Microsoft\.NET\.Test\.Sdk|MSTest\.Sdk|<IsTestProject>[[:space:]]*true')
+          [ "${#test_projects[@]}" -gt 0 ] || { echo "::error::No test projects found."; exit 1; }
+          solution_projects="$(dotnet sln OnlineContract.sln list | sed -e 's|\\|/|g' -e 's/\r$//')"
+          for project in "${test_projects[@]}"; do
+            grep -qxF "$project" <<< "$solution_projects" || { echo "::error::$project is not in OnlineContract.sln."; exit 1; }
+          done
+          mkdir -p "$RESULTS_DIR"
+          dotnet test OnlineContract.sln --configuration Release --no-build --list-tests | tee "$RESULTS_DIR/discovered-tests.txt"
+          count="$(awk '/The following Tests are available:/ { listing = 1; next } listing && /^    [^ ]/ { n++ } END { print n + 0 }' "$RESULTS_DIR/discovered-tests.txt")"
+          echo "Discovered $count tests in ${#test_projects[@]} test project(s)."
+          [ "$count" -gt 0 ] || { echo "::error::Test discovery returned zero tests."; exit 1; }
+
+      - name: Run tests
+        # A test that hangs for 10 minutes is stopped and named in the log instead of running into the job timeout.
+        run: |
+          dotnet test OnlineContract.sln --configuration Release --no-build \
+            --results-directory "$RESULTS_DIR" --logger "trx;LogFilePrefix=tests" \
+            --blame-hang-timeout 10m --blame-hang-dump-type none
+
+      - name: Verify test results
+        if: always()
+        shell: python3 {0}
+        run: |
+          import glob
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          ns = '{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}'
+          results_dir = os.environ['RESULTS_DIR']
+          minimum = int(os.environ['MIN_DOTNET_TESTS'])
+          errors = []
+
+
+          def method(name):
+              # A theory can expand into more cases at run time than discovery lists, so discovery is matched per method.
+              return name.split('(', 1)[0].strip()
+
+
+          discovered, assemblies = [], 0
+          listing = os.path.join(results_dir, 'discovered-tests.txt')
+          if os.path.isfile(listing):
+              in_list = False
+              with open(listing, encoding='utf-8', errors='replace') as lines:
+                  for line in lines:
+                      line = line.rstrip('\r\n')
+                      if 'The following Tests are available:' in line:
+                          assemblies += 1
+                          in_list = True
+                      elif in_list and line.startswith('    ') and line.strip():
+                          discovered.append(line.strip())
+                      elif line.strip():
+                          in_list = False
+          else:
+              errors.append('Test discovery did not run.')
+
+          trx_files = sorted(glob.glob(os.path.join(results_dir, '**', '*.trx'), recursive=True))
+          executed = [(result.get('testName'), result.get('outcome'))
+                      for path in trx_files
+                      for result in ET.parse(path).getroot().iter(ns + 'UnitTestResult')]
+          not_passed = [f'{outcome}: {name}' for name, outcome in executed if outcome != 'Passed']
+          not_run = Counter(map(method, discovered)) - Counter(method(name) for name, _ in executed)
+
+          if not discovered:
+              errors.append('Test discovery returned zero tests.')
+          if len(trx_files) != assemblies:
+              errors.append(f'{assemblies} test assemblies were discovered, but {len(trx_files)} result files were written.')
+          if not_passed:
+              errors.append(f'{len(not_passed)} tests did not pass (failed, skipped or not executed): ' + '; '.join(not_passed[:20]))
+          if not_run:
+              errors.append(f'{sum(not_run.values())} discovered tests did not run: ' + ', '.join(sorted(not_run)[:20]))
+          if len(executed) < minimum:
+              errors.append(f'Only {len(executed)} tests ran; MIN_DOTNET_TESTS requires at least {minimum}.')
+
+          report = ('### .NET tests\n\n| Discovered | Ran | Passed | Not passed |\n|---|---|---|---|\n'
+                    f'| {len(discovered)} | {len(executed)} | {len(executed) - len(not_passed)} | {len(not_passed)} |\n')
+          print(report)
+          if os.environ.get('GITHUB_STEP_SUMMARY'):
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(report)
+          for error in errors:
+              print(f'::error::{error}')
+          sys.exit(1 if errors else 0)
+
+      - name: Save SQL Server log
+        if: failure()
+        run: |
+          mkdir -p "$RESULTS_DIR"
+          docker logs mssql > "$RESULTS_DIR/sqlserver.log" 2>&1 || true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: dotnet-test-results
+          path: ci-results/dotnet
+          if-no-files-found: warn
+          retention-days: 14
+
+  js:
+    name: JS tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RESULTS_DIR: ci-results/js
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Discover tests
+        run: |
+          set -euo pipefail
+          # Every committed *.test.mjs, *.test.cjs and *.test.js file in the repository, except installed packages.
+          mapfile -d '' -t files < <(git ls-files -z -- '*.test.mjs' '*.test.cjs' '*.test.js' | grep -zvE '(^|/)node_modules/')
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No JavaScript test files (*.test.mjs, *.test.cjs, *.test.js) found."; exit 1; }
+          mkdir -p "$RESULTS_DIR"
+          printf '%s\n' "${files[@]}" > "$RESULTS_DIR/discovered-files.txt"
+          echo "Discovered ${#files[@]} JavaScript test file(s):"
+          cat "$RESULTS_DIR/discovered-files.txt"
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          mapfile -t files < "$RESULTS_DIR/discovered-files.txt"
+          node --test --test-timeout=60000 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="$RESULTS_DIR/junit.xml" \
+            "${files[@]}"
+
+      - name: Verify test results
+        if: always()
+        shell: python3 {0}
+        run: |
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          results_dir = os.environ['RESULTS_DIR']
+          minimum = int(os.environ['MIN_JS_TESTS'])
+          errors = []
+
+
+          def canonical(path):
+              return os.path.normcase(os.path.realpath(path))
+
+
+          def is_file_level(case):
+              # Node reports a test file that defines no tests, fails to load or exits early as one test named after the file.
+              name, file = case.get('name', ''), case.get('file', '')
+              return bool(name and file) and canonical(name) == canonical(file)
+
+
+          def has_failed(case):
+              return case.find('failure') is not None or case.find('error') is not None
+
+
+          discovered = {}
+          listing = os.path.join(results_dir, 'discovered-files.txt')
+          if os.path.isfile(listing):
+              with open(listing, encoding='utf-8') as lines:
+                  discovered = {canonical(line.strip()): line.strip() for line in lines if line.strip()}
+          report_path = os.path.join(results_dir, 'junit.xml')
+          cases = list(ET.parse(report_path).getroot().iter('testcase')) if os.path.isfile(report_path) else []
+          tests = [case for case in cases if not is_file_level(case)]
+          broken_files = [case.get('name') for case in cases if is_file_level(case) and has_failed(case)]
+          failed = [case for case in tests if has_failed(case)]
+          skipped = [case for case in tests if case.find('skipped') is not None]
+          per_file = Counter(canonical(case.get('file', '')) for case in tests)
+
+          if not discovered:
+              errors.append('Test discovery found no JavaScript test files.')
+          if not tests:
+              errors.append('No JavaScript test results were reported.')
+          for path, shown in discovered.items():
+              if per_file[path] == 0:
+                  errors.append(f'{shown} reported no tests.')
+          if broken_files:
+              errors.append(f'{len(broken_files)} test files failed to load or exited early: ' + '; '.join(broken_files[:20]))
+          if failed:
+              errors.append(f'{len(failed)} tests failed: ' + '; '.join(case.get('name', '?') for case in failed[:20]))
+          if skipped:
+              errors.append(f'{len(skipped)} tests were skipped or marked todo: ' + '; '.join(case.get('name', '?') for case in skipped[:20]))
+          if len(tests) < minimum:
+              errors.append(f'Only {len(tests)} tests ran; MIN_JS_TESTS requires at least {minimum}.')
+
+          report = ('### JavaScript tests\n\n| Test files | Ran | Passed | Failed | Skipped | Broken files |\n|---|---|---|---|---|---|\n'
+                    f'| {len(discovered)} | {len(tests)} | {len(tests) - len(failed) - len(skipped)} | {len(failed)} | {len(skipped)} | {len(broken_files)} |\n')
+          print(report)
+          if os.environ.get('GITHUB_STEP_SUMMARY'):
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(report)
+          for error in errors:
+              print(f'::error::{error}')
+          sys.exit(1 if errors else 0)
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: js-test-results
+          path: ci-results/js
+          if-no-files-found: warn
+          retention-days: 14
+
+  all-tests:
+    name: All Tests
+    # always(): a failed, cancelled or skipped test job must turn this check red, never leave it skipped (skipped counts as passing).
+    if: always()
+    needs: [dotnet, js]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every test job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null \
+            || { echo "::error::Every test job must succeed."; exit 1; }
