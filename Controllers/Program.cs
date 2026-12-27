@@ -8,6 +8,7 @@ using System.Text;
 using System.Security.Claims;
 using OnlineContract.Data;
 using OnlineContract.Helpers;
+using OnlineContract.Infrastructure;
 using OnlineContract.Models;
 using OnlineContract.Dtos;
 using System.Text.Json;
@@ -88,8 +89,13 @@ if (!builder.Environment.IsEnvironment("Testing"))
     });
 }
 
+// HttpClient factory for external API calls (WSPay refund, etc.)
+builder.Services.AddHttpClient();
+
 // Email services: register the SMTP MailKit sender and adapter to the existing IEmailService helper
 builder.Services.AddScoped<OnlineContract.Services.IEmailService, OnlineContract.Services.EmailService>();
+// Forgot password service (handles rate limiting, token creation, email sending)
+builder.Services.AddScoped<OnlineContract.Services.IForgotPasswordService, OnlineContract.Services.ForgotPasswordService>();
 // Register new services
 builder.Services.AddScoped<OnlineContract.Services.ProductQueryService>();
 builder.Services.AddScoped<OnlineContract.Services.CartService>();
@@ -98,6 +104,32 @@ builder.Services.AddScoped<OnlineContract.Services.AnonCartCacheService>();
 builder.Services.AddScoped<OnlineContract.Services.CartMergeService>();
 builder.Services.AddScoped<OnlineContract.Services.VariantAvailabilityService>();
 builder.Services.AddScoped<OnlineContract.Services.WriteOffApprovalTaskService>();
+
+// EOM Report services
+builder.Services.Configure<OnlineContract.Services.Reports.EomReportSettings>(
+    builder.Configuration.GetSection("ReportSettings"));
+builder.Services.AddSingleton<OnlineContract.Services.Notifications.INotificationService, OnlineContract.Services.Notifications.NotificationService>();
+builder.Services.AddScoped<OnlineContract.Services.Reports.IEomReportPdfRenderer, OnlineContract.Services.Reports.EomReportPdfRenderer>();
+builder.Services.AddScoped<OnlineContract.Services.Reports.IEomReportService, OnlineContract.Services.Reports.EomReportService>();
+// Only register the scheduler in non-Testing environments
+if (!builder.Environment.IsEnvironment("Testing"))
+{
+    builder.Services.AddHostedService<OnlineContract.Services.Reports.EomReportScheduler>();
+}
+
+// Draft Contract Purge services
+builder.Services.AddScoped<OnlineContract.Services.DraftPurge.IDraftContractPurgeService, OnlineContract.Services.DraftPurge.DraftContractPurgeService>();
+// Manual runs of long processes continue in the background after the HTTP request returns; as a hosted service
+// it makes shutdown wait until a running process has recorded its final status
+builder.Services.AddSingleton<OnlineContract.Services.BackgroundProcessRunner>();
+builder.Services.AddSingleton<OnlineContract.Services.IBackgroundProcessRunner>(sp => sp.GetRequiredService<OnlineContract.Services.BackgroundProcessRunner>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OnlineContract.Services.BackgroundProcessRunner>());
+// Only register the scheduler in non-Testing environments
+if (!builder.Environment.IsEnvironment("Testing"))
+{
+    builder.Services.AddHostedService<OnlineContract.Services.DraftPurge.DraftContractPurgeScheduler>();
+}
+
 // Payments
 // Use stub client in non-Production environments to allow local testing without credentials
 var wspEnv = builder.Configuration["Payments:WSPay:Environment"] ?? (builder.Environment.IsProduction() ? "Production" : "Testing");
@@ -106,6 +138,7 @@ if (!string.Equals(wspEnv, "Production", StringComparison.OrdinalIgnoreCase))
 else
     builder.Services.AddScoped<OnlineContract.Services.IWspayClient, OnlineContract.Services.WspayClient>();
 builder.Services.AddScoped<OnlineContract.Services.IPaymentService, OnlineContract.Services.PaymentService>();
+builder.Services.AddScoped<OnlineContract.Services.IRefundService, OnlineContract.Services.RefundService>();
 
 // Cookie Authentication + Authorization
 builder.Services
@@ -167,6 +200,11 @@ builder.Services.AddControllers(options =>
         // Prefer stream-based JSON formatter first to avoid PipeWriter issues in TestServer
         options.OutputFormatters.Insert(0, new StreamJsonOutputFormatter(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
     }
+})
+.AddJsonOptions(options =>
+{
+    // Use UnsafeRelaxedJsonEscaping to properly display Latin diacritics (ć, č, š, ž, đ, etc.)
+    options.JsonSerializerOptions.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
 });
 
 // Suppress automatic 400 responses from [ApiController] so validation stays manual,
@@ -209,29 +247,6 @@ var app = builder.Build();
 // Rewrite: /route -> /route.html
 // -------------------------
 
-// If an already-authenticated user attempts to open the login/signin pages
-// directly (typing the URL or opening a bookmarked link), redirect them
-// to `/home`. We do a lightweight cookie presence check here to avoid
-// forcing full authentication middleware before rewrites.
-app.Use(async (ctx, next) =>
-{
-    try
-    {
-        var p = ctx.Request.Path.Value ?? string.Empty;
-        if (p.StartsWith("/login", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/signin", StringComparison.OrdinalIgnoreCase))
-        {
-            // Consider the user authenticated when the auth cookie exists.
-            if (ctx.Request.Cookies != null && ctx.Request.Cookies.ContainsKey(".OnlineContract.Auth"))
-            {
-                ctx.Response.Redirect("/home");
-                return;
-            }
-        }
-    }
-    catch { }
-    await next();
-});
-
 var rewriteOptions = new RewriteOptions()
     .AddRewrite("(?i)^login$", "login.html", skipRemainingRules: true)
     .AddRewrite("(?i)^home$", "home.html", skipRemainingRules: true)
@@ -244,12 +259,15 @@ var rewriteOptions = new RewriteOptions()
     .AddRewrite("(?i)^contracts$", "contracts.html", skipRemainingRules: true)
     .AddRewrite("(?i)^approvalrules$", "approvalrules.html", skipRemainingRules: true)
     .AddRewrite("(?i)^processes$", "processes.html", skipRemainingRules: true)
+    .AddRewrite("(?i)^processlog$", "processlog.html", skipRemainingRules: true)
     .AddRewrite("(?i)^tasks$", "tasks.html", skipRemainingRules: true)
     .AddRewrite("(?i)^reset$", "reset-password.html", skipRemainingRules: true)
     .AddRewrite("(?i)^contractshistory$", "contractshistory.html", skipRemainingRules: true)
     .AddRewrite("(?i)^payments/wspay/return/success$", "payments-return-success.html", skipRemainingRules: true)
     .AddRewrite("(?i)^payments/wspay/return/cancel$", "payments-return-cancel.html", skipRemainingRules: true)
-    .AddRewrite("(?i)^payments/wspay/mock$", "payments-mock.html", skipRemainingRules: true);
+    .AddRewrite("(?i)^payments/wspay/mock$", "payments-mock.html", skipRemainingRules: true)
+    .AddRewrite("(?i)^terms$", "terms.html", skipRemainingRules: true)
+    .AddRewrite("(?i)^privacy$", "privacy.html", skipRemainingRules: true);
 
 app.UseRewriter(rewriteOptions);
 
@@ -271,6 +289,25 @@ if (!string.IsNullOrEmpty(appOrigin))
 
 app.UseAuthentication();
 app.UseAuthorization();
+
+// If an already-authenticated user opens the login/signin pages directly, redirect them to /home.
+// This runs after authentication so a stale, expired or undecryptable auth cookie does not lock
+// the user out of the login page.
+app.Use(async (ctx, next) =>
+{
+    var p = ctx.Request.Path.Value ?? string.Empty;
+    if ((p.StartsWith("/login", StringComparison.OrdinalIgnoreCase) || p.StartsWith("/signin", StringComparison.OrdinalIgnoreCase))
+        && (ctx.User?.Identity?.IsAuthenticated ?? false))
+    {
+        ctx.Response.Redirect("/home");
+        return;
+    }
+    await next();
+});
+
+// Role checks for protected HTML pages (also covers direct *.html requests and rewritten routes)
+app.UsePageAccessGuard();
+
 if (!app.Environment.IsEnvironment("Testing"))
 {
     app.UseSession();
@@ -314,12 +351,22 @@ app.UseStaticFiles(new StaticFileOptions
     }
 });
 
-// Map physical product images folder to /product-images
-app.UseStaticFiles(new StaticFileOptions
+// Map physical product images folder to /product-images (configurable via ProductImages:Path).
+// A missing folder is created on demand instead of crashing the app at startup.
+var productImagesPath = ProductImagesOptions.ResolvePath(app.Configuration);
+try
 {
-    FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(@"C:\Projects\Build\InstallDocs"),
-    RequestPath = "/product-images"
-});
+    Directory.CreateDirectory(productImagesPath);
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(productImagesPath),
+        RequestPath = "/product-images"
+    });
+}
+catch (Exception ex)
+{
+    app.Logger.LogWarning(ex, "Product images folder '{Path}' is not available; /product-images will not be served.", productImagesPath);
+}
 
 // -------------------------
 // Routes
@@ -492,8 +539,16 @@ app.MapGet("/checkout", async (HttpContext ctx, OnlineContract.Services.CartMerg
     }
     if (anonSvc.TryGetAnonId(out var anonId))
     {
-        await mergeSvc.MergeAnonIntoUserDraftAsync(userId.Value, anonId, ctx.RequestAborted);
-        // After success the anon cookie/cache are cleared.
+        try
+        {
+            await mergeSvc.MergeAnonIntoUserDraftAsync(userId.Value, anonId, ctx.RequestAborted);
+            // After success the anon cookie/cache are cleared.
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Merge is atomic: nothing was merged and the anonymous cart is kept, so the user can retry.
+            app.Logger.LogWarning(ex, "Anonymous cart merge rejected during checkout for user {UserId}", userId.Value);
+        }
     }
     // Redirect to existing contracts page (acts as checkout/cart view in this app)
     return Results.Redirect("/contracts");
@@ -582,9 +637,10 @@ app.MapGet("/checkout", async (HttpContext ctx, OnlineContract.Services.CartMerg
 
 // Product Notes endpoints
 
-// Notes page route
+// Notes page route (staff only, same as notes.html and the /api/notes endpoints)
 app.MapGet("/notes", (HttpContext context) =>
 {
+    if (!UserContextHelper.IsStaff(context)) return Results.Redirect("/home");
     var filePath = Path.Combine(app.Environment.WebRootPath, "notes.html");
     return Results.File(filePath, "text/html");
 }).RequireAuthorization();

@@ -22,6 +22,19 @@ namespace OnlineContract.Helpers
             return $"pbkdf2${Iterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(subkey)}";
         }
 
+        /// <summary>
+        /// True when the stored hash is not in the current PBKDF2 format (e.g. legacy unsalted SHA-256)
+        /// or uses fewer iterations than the current setting, so it should be re-hashed after a successful login.
+        /// </summary>
+        public static bool NeedsRehash(string? storedHash)
+        {
+            if (string.IsNullOrEmpty(storedHash)) return false;
+            var s = storedHash.Trim();
+            if (!s.StartsWith("pbkdf2$", StringComparison.Ordinal)) return true;
+            var parts = s.Split(new[] { '$' }, 4);
+            return parts.Length != 4 || !int.TryParse(parts[1], out var iterations) || iterations < Iterations;
+        }
+
         public static bool VerifyPassword(string inputPassword, string storedHash)
         {
             if (string.IsNullOrEmpty(storedHash))

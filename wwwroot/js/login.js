@@ -337,8 +337,8 @@ document.getElementById('registerForm')?.addEventListener('submit', async (e) =>
       body: JSON.stringify({ firstName, lastName, email, phone: fullPhone, username, password: regPassword, city, streetAddress, postalCode, roleId: desiredRoleId })
     });
 
-    if (!res.ok) throw new Error('Register failed');
-    const data = await res.json();
+    const data = await res.json().catch(() => null);
+    if (!res.ok && !data) throw new Error('Register failed');
 
     if (!data || data.success !== true) {
       showToast('error', data?.message || 'Registration failed');

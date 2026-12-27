@@ -57,6 +57,69 @@ public static class TestDataSeeder
             Stamp = 0
         });
 
+        db.AxUsers.Add(new AxUser
+        {
+            Id = 125,
+            Code = "worker",
+            Email = "worker@example.com",
+            Phone = "0611111111",
+            City = "Belgrade",
+            StreetAddress = "Knez 3",
+            PostalCode = "11000",
+            RoleId = 6, // Employee/Worker
+            IsActive = true,
+            IsDeleted = false,
+            Password = OnlineContract.Helpers.PasswordHelper.HashPassword("Password1"),
+            FirstName = "Worker",
+            LastName = "User",
+            OwnerId = 124,
+            CreatedDt = DateTime.Now,
+            PasswordDt = DateTime.Now,
+            Stamp = 0
+        });
+
+        db.AxUsers.Add(new AxUser
+        {
+            Id = 126,
+            Code = "testuser2",
+            Email = "user2@example.com",
+            Phone = "0612345679",
+            City = "Belgrade",
+            StreetAddress = "Knez Mihailova 2",
+            PostalCode = "11000",
+            RoleId = 5, // Customer
+            IsActive = true,
+            IsDeleted = false,
+            Password = OnlineContract.Helpers.PasswordHelper.HashPassword("Password1"),
+            FirstName = "Test2",
+            LastName = "User",
+            OwnerId = 124,
+            CreatedDt = DateTime.Now,
+            PasswordDt = DateTime.Now,
+            Stamp = 0
+        });
+
+        db.AxUsers.Add(new AxUser
+        {
+            Id = 127,
+            Code = "testuser3",
+            Email = "user3@example.com",
+            Phone = "0612345680",
+            City = "Belgrade",
+            StreetAddress = "Knez Mihailova 3",
+            PostalCode = "11000",
+            RoleId = 5, // Customer
+            IsActive = true,
+            IsDeleted = false,
+            Password = OnlineContract.Helpers.PasswordHelper.HashPassword("Password1"),
+            FirstName = "Test3",
+            LastName = "User",
+            OwnerId = 124,
+            CreatedDt = DateTime.Now,
+            PasswordDt = DateTime.Now,
+            Stamp = 0
+        });
+
         // Product & variants
         var p = new Product { Id = 100, Name = "T-Shirt", IsActive = true, IsDeleted = false, InputDt = DateTime.Now, Stamp = 0 };
         db.Products.Add(p);
@@ -144,7 +207,7 @@ public static class TestDataSeeder
             TaskAssignedToId = 124, // assign to admin
             AmtThreshold = 1000m,
             PctThreshold = 0m,
-            ApprovalRuleContextId = 41,
+            ApprovalRuleContextId = (int)OnlineContract.Helpers.ApprovalRuleContext.RefundPayment, // 41
             Stamp = 0
         });
         db.ApprovalRules.Add(new ApprovalRule
@@ -156,7 +219,7 @@ public static class TestDataSeeder
             TaskAssignedToId = 124, // assign to admin
             AmtThreshold = 0m,
             PctThreshold = 50m,
-            ApprovalRuleContextId = 42,
+            ApprovalRuleContextId = (int)OnlineContract.Helpers.ApprovalRuleContext.ContractWriteOff, // 42
             Stamp = 0
         });
         db.SaveChanges();

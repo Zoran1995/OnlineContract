@@ -432,6 +432,11 @@ namespace OnlineContract.Controllers
 
                     int vId = vd.Id.GetValueOrDefault(0);
                     string size = vd.Size ?? ""; string color = vd.Color ?? ""; decimal amount = vd.Amount; string? photo = NormalizePhotoFileName(vd.PhotoFileName); bool isActive = vd.IsActive; int qty1 = Math.Max(0, vd.QtyStore1); int qty2 = Math.Max(0, vd.QtyStore2);
+                    var variantLengthError = FieldLimits.FirstViolation(
+                        (size, FieldLimits.VariantSize, "Size"),
+                        (color, FieldLimits.VariantColor, "Color"),
+                        (photo, FieldLimits.VariantPhotoFileName, "Photo file name"));
+                    if (variantLengthError != null) throw new InvalidOperationException(variantLengthError);
                     ProductVariant? v;
                     if (vId <= 0)
                     {
@@ -639,7 +644,7 @@ namespace OnlineContract.Controllers
 
         [HttpPost("upload-photo")]
         [Authorize]
-        public async Task<IActionResult> UploadPhoto()
+        public async Task<IActionResult> UploadPhoto([FromServices] IConfiguration cfg)
         {
             if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
             try
@@ -648,7 +653,7 @@ namespace OnlineContract.Controllers
                 var form = await Request.ReadFormAsync(); var file = form.Files.FirstOrDefault();
                 if (file == null || file.Length <= 0) return JsonResultHelper.StableJson(_env, new { success = false, message = "No image was uploaded. Please choose an image file and try again." }, StatusCodes.Status400BadRequest);
 
-                var uploadDir = @"C:\\Projects\\Build\\InstallDocs"; Directory.CreateDirectory(uploadDir);
+                var uploadDir = ProductImagesOptions.ResolvePath(cfg); Directory.CreateDirectory(uploadDir);
                 var originalName = Path.GetFileName(file.FileName ?? "").Trim(); if (string.IsNullOrWhiteSpace(originalName)) originalName = "upload.bin";
                 var ext = (Path.GetExtension(originalName) ?? "").ToLowerInvariant(); var allowedExt = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".gif", ".webp" };
                 if (!allowedExt.Contains(ext)) return JsonResultHelper.StableJson(_env, new { success = false, message = "Invalid image format. Allowed formats are PNG, JPG/JPEG, GIF, and WEBP." }, StatusCodes.Status400BadRequest);

@@ -1,18 +1,24 @@
 using Microsoft.Extensions.Configuration;
 using System.Text;
 using System.Security.Cryptography;
+using System.Net.Http.Json;
 
 namespace OnlineContract.Services
 {
     public class WspayClient : IWspayClient
     {
         private readonly IConfiguration _cfg;
-        public WspayClient(IConfiguration cfg) { _cfg = cfg; }
+        private readonly HttpClient _httpClient;
+
+        public WspayClient(IConfiguration cfg, IHttpClientFactory? httpClientFactory = null)
+        {
+            _cfg = cfg;
+            _httpClient = httpClientFactory?.CreateClient("WSPay") ?? new HttpClient();
+        }
 
         public async Task<(bool ok, string redirectUrl, string externalOrderId, string? error)> CreateHostedPaymentAsync(int contractId, decimal amount, string currency, string customerEmail, string customerName)
         {
             var baseSection = _cfg.GetSection("Payments:WSPay");
-            var env = baseSection["Environment"] ?? "Sandbox";
             var merchantId = baseSection["MerchantId"] ?? string.Empty;
             var storeId = baseSection["StoreId"] ?? string.Empty;
             var apiSecret = baseSection["ApiSecret"] ?? string.Empty;
@@ -43,20 +49,30 @@ namespace OnlineContract.Services
             var signature = ComputeHmacSha256(apiSecret, canonical);
 
             // Choose endpoint
-            var endpoint = env.Equals("Production", StringComparison.OrdinalIgnoreCase)
-                ? "https://form.wspay.eu/authorization.aspx"
-                : "https://formtest.wspay.eu/authorization.aspx";
-
-            // Build redirect URL via temporary page that auto-POSTs, return endpoint for form submit
-            // For simplicity here return endpoint and let frontend build form fields
-            var redirectUrl = endpoint;
+            var redirectUrl = BuildRedirectUrl(contractId, externalOrderId);
 
             // Normally we'd return a set of fields; keep URL-only for now
             await Task.CompletedTask;
             return (true, redirectUrl, externalOrderId, null);
         }
 
+        public string BuildRedirectUrl(int contractId, string externalOrderId)
+        {
+            // Build redirect URL via temporary page that auto-POSTs, return endpoint for form submit
+            // For simplicity here return endpoint and let frontend build form fields
+            var env = _cfg.GetSection("Payments:WSPay")["Environment"] ?? "Sandbox";
+            return env.Equals("Production", StringComparison.OrdinalIgnoreCase)
+                ? "https://form.wspay.eu/authorization.aspx"
+                : "https://formtest.wspay.eu/authorization.aspx";
+        }
+
         public bool VerifyWebhookSignature(string signature, string canonical, string secret)
+            => VerifyHmacSignature(signature, canonical, secret);
+
+        /// <summary>
+        /// Constant-time check of an HMAC-SHA256 signature (hex or Base64) over <paramref name="canonical"/>.
+        /// </summary>
+        public static bool VerifyHmacSignature(string? signature, string canonical, string secret)
         {
             var expectedHex = ComputeHmacSha256(secret, canonical);
             // PSPs may send Base64 or Hex; normalize both sides
@@ -92,6 +108,87 @@ namespace OnlineContract.Services
         }
 
         public string BuildCanonicalString(IDictionary<string, string?> fields) => BuildCanonicalStringForWebhook(fields);
+
+        public async Task<RefundResult> RefundAsync(string originalTransactionId, string originalExternalOrderId, decimal amount, string currency)
+        {
+            var baseSection = _cfg.GetSection("Payments:WSPay");
+            var env = baseSection["Environment"] ?? "Sandbox";
+            var merchantId = baseSection["MerchantId"] ?? string.Empty;
+            var apiSecret = baseSection["ApiSecret"] ?? string.Empty;
+            var useMinor = string.Equals(baseSection["UseMinorUnits"], "true", StringComparison.OrdinalIgnoreCase);
+
+            if (string.IsNullOrWhiteSpace(merchantId) || string.IsNullOrWhiteSpace(apiSecret))
+                return new RefundResult(false, null, "Missing WSPay credentials");
+
+            if (string.IsNullOrWhiteSpace(originalTransactionId))
+                return new RefundResult(false, null, "Original transaction ID is required for refund");
+
+            // Amount representation (minor units optional)
+            var amountStr = useMinor
+                ? ((long)Math.Round(amount * 100m, 0, MidpointRounding.AwayFromZero)).ToString()
+                : amount.ToString("0.00");
+
+            var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+            var refundId = $"R-{originalExternalOrderId}-{Guid.NewGuid():N}";
+
+            // Build canonical string for refund request signing
+            var canonical = BuildCanonicalString(new Dictionary<string, string?>
+            {
+                { "merchantId", merchantId },
+                { "externalOrderId", originalExternalOrderId },
+                { "amount", amountStr },
+                { "currency", currency },
+                { "status", "refund" },
+                { "timestamp", timestamp },
+                { "transactionId", originalTransactionId }
+            });
+            var signature = ComputeHmacSha256(apiSecret, canonical);
+
+            // Choose refund API endpoint
+            var endpoint = env.Equals("Production", StringComparison.OrdinalIgnoreCase)
+                ? "https://api.wspay.eu/v1/refund"
+                : "https://apitest.wspay.eu/v1/refund";
+
+            try
+            {
+                var requestBody = new
+                {
+                    merchantId,
+                    transactionId = originalTransactionId,
+                    externalOrderId = originalExternalOrderId,
+                    amount = amountStr,
+                    currency,
+                    timestamp,
+                    signature
+                };
+
+                var response = await _httpClient.PostAsJsonAsync(endpoint, requestBody);
+                
+                if (response.IsSuccessStatusCode)
+                {
+                    var result = await response.Content.ReadFromJsonAsync<WspayRefundResponse>();
+                    if (result?.Success == true)
+                    {
+                        return new RefundResult(true, result.RefundTransactionId ?? refundId, null);
+                    }
+                    return new RefundResult(false, null, result?.ErrorMessage ?? "Refund failed");
+                }
+                
+                var errorContent = await response.Content.ReadAsStringAsync();
+                return new RefundResult(false, null, $"WSPay API returned {response.StatusCode}: {errorContent}");
+            }
+            catch (Exception ex)
+            {
+                return new RefundResult(false, null, $"Failed to call WSPay refund API: {ex.Message}");
+            }
+        }
+
+        private class WspayRefundResponse
+        {
+            public bool Success { get; set; }
+            public string? RefundTransactionId { get; set; }
+            public string? ErrorMessage { get; set; }
+        }
 
         private static string ComputeHmacSha256(string secret, string canonical)
         {

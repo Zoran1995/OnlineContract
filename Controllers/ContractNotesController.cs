@@ -29,6 +29,7 @@ namespace OnlineContract.Controllers
             {
                 var c = await _db.Contracts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id);
                 if (c == null) return StatusCode(StatusCodes.Status404NotFound);
+                if (!UserContextHelper.CanAccessContract(HttpContext, c.InputUserId)) return StatusCode(StatusCodes.Status403Forbidden);
 
                 var pageIndex = page < 1 ? 1 : page;
                 var size = pageSize <= 0 ? 10 : (pageSize > 200 ? 200 : pageSize);
@@ -103,10 +104,16 @@ namespace OnlineContract.Controllers
             {
                 var c = await _db.Contracts.FirstOrDefaultAsync(x => x.Id == id);
                 if (c == null) return StatusCode(StatusCodes.Status404NotFound);
+                if (!UserContextHelper.CanAccessContract(HttpContext, c.InputUserId)) return StatusCode(StatusCodes.Status403Forbidden);
 
                 int uid = Infrastructure.UserContextHelper.GetCurrentUserId(HttpContext);
                 var dto = await Request.ReadFromJsonAsync<Dtos.NotesBulkSaveDto>();
                 if (dto == null) return StatusCode(StatusCodes.Status400BadRequest);
+
+                var subjectError = FieldLimits.FirstViolation((dto.Add ?? new List<Dtos.NoteCreateDto>())
+                    .Select(a => (a.Subject, FieldLimits.NoteSubject, "Subject"))
+                    .ToArray());
+                if (subjectError != null) return JsonResultHelper.StableJson(_env, new { success = false, message = subjectError });
 
                 var isSqlite = _db.Database.ProviderName?.IndexOf("Sqlite", StringComparison.OrdinalIgnoreCase) >= 0;
 
@@ -129,7 +136,7 @@ namespace OnlineContract.Controllers
                         var sqlIns = "INSERT INTO dbo.note (product_id, contract_id, comment, subject, is_main, is_deleted, is_active, input_dt, input_user_id, last_modified_by_id, last_updated_dt, stamp) VALUES (NULL, @pId, @pComment, @pSubject, 0, 0, @pActive, dbo.GetLocalTime(), @pUid, @pUid, dbo.GetLocalTime(), 0);";
                         var pId = new Microsoft.Data.SqlClient.SqlParameter("@pId", System.Data.SqlDbType.Int) { Value = id };
                         var pComment = new Microsoft.Data.SqlClient.SqlParameter("@pComment", System.Data.SqlDbType.NVarChar, -1) { Value = (object)comment };
-                        var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, 255) { Value = (object)((add.Subject ?? "").Trim()) };
+                        var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, FieldLimits.NoteSubject) { Value = (object)((add.Subject ?? "").Trim()) };
                         var pActive = new Microsoft.Data.SqlClient.SqlParameter("@pActive", System.Data.SqlDbType.Int) { Value = (add.IsActive ? 1 : 0) };
                         var pUid = new Microsoft.Data.SqlClient.SqlParameter("@pUid", System.Data.SqlDbType.Int) { Value = uid };
                         await _db.Database.ExecuteSqlRawAsync(sqlIns, pId, pComment, pSubject, pActive, pUid);

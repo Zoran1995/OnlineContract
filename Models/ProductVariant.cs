@@ -14,11 +14,11 @@ namespace OnlineContract.Models
         public int ProductId { get; set; }
 
         [Column("size")]
-        [MaxLength(50)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.VariantSize)]
         public string? Size { get; set; }
 
         [Column("color")]
-        [MaxLength(50)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.VariantColor)]
         public string? Color { get; set; }
 
         [Column("amount")]
@@ -46,15 +46,15 @@ namespace OnlineContract.Models
         public int Stamp { get; set; }
 
         [Column("size_key")]
-        [MaxLength(50)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.VariantSize)]
         public string? SizeKey { get; set; }
 
         [Column("color_key")]
-        [MaxLength(50)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.VariantColor)]
         public string? ColorKey { get; set; }
 
         [Column("photo_file_name")]
-        [MaxLength(255)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.VariantPhotoFileName)]
         public string? PhotoFileName { get; set; }
     }
 }

@@ -8,15 +8,21 @@ public class CartMergeService
 {
     private readonly CartService _cartService;
     private readonly AnonCartCacheService _anonSvc;
+    private readonly AppDbContext _db;
     private readonly ILogger<CartMergeService> _logger;
 
-    public CartMergeService(CartService cartService, AnonCartCacheService anonSvc, ILogger<CartMergeService> logger)
+    public CartMergeService(CartService cartService, AnonCartCacheService anonSvc, AppDbContext db, ILogger<CartMergeService> logger)
     {
         _cartService = cartService;
         _anonSvc = anonSvc;
+        _db = db;
         _logger = logger;
     }
 
+    /// <summary>
+    /// Merges anonymous cart into the authenticated user's draft contract.
+    /// Uses a single transaction for atomicity - if any item fails, none are merged.
+    /// </summary>
     public async Task MergeAnonIntoUserDraftAsync(int userId, Guid anonId, CancellationToken ct)
     {
         if (userId <= 0) throw new ArgumentException("Invalid userId");
@@ -29,12 +35,26 @@ public class CartMergeService
 
         _logger.LogInformation("Starting anon cart merge for {UserId} (AnonId={AnonId}) with {Count} items", userId, anonId, items.Count);
 
-        foreach (var item in items)
+        // Use single transaction for atomicity
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+        try
         {
-            await _cartService.AddToCartAsync(userId, item.VariantId, item.Qty, ct);
-        }
+            foreach (var item in items)
+            {
+                await _cartService.AddToCartAsync(userId, item.VariantId, item.Qty, ct);
+            }
 
-        await _anonSvc.ClearAsync(anonId, ct);
-        _logger.LogInformation("Anon cart merge completed for {UserId} (AnonId={AnonId})", userId, anonId);
+            await tx.CommitAsync(ct);
+
+            // Only clear anon cart after successful commit
+            await _anonSvc.ClearAsync(anonId, ct);
+            _logger.LogInformation("Anon cart merge completed for {UserId} (AnonId={AnonId})", userId, anonId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Anon cart merge failed for {UserId} (AnonId={AnonId}). Rolling back.", userId, anonId);
+            await tx.RollbackAsync(ct);
+            throw;
+        }
     }
 }

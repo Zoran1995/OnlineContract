@@ -38,6 +38,47 @@ namespace OnlineContract.Tests
             Assert.True((bool)found2["isActive"]!);
         }
 
+        [Fact]
+        public async System.Threading.Tasks.Task Customer_CannotUseNotesApi()
+        {
+            var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("testuser2", "Password1");
+            if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+
+            // testuser2 does not own contract 500 and is not staff.
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync("/api/notes?contractId=500&page=1&pageSize=50")).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.PostAsJsonAsync("/api/notes", new { Subject = "x", Comment = "y", ContractId = 500 })).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.PutAsJsonAsync("/api/notes/1", new { Comment = "changed" })).StatusCode);
+            Assert.Equal(System.Net.HttpStatusCode.Forbidden, (await client.GetAsync("/api/notes/1")).StatusCode);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Worker_CanCreateNotes()
+        {
+            var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("worker", "Password1");
+            if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+            var resp = await client.PostAsJsonAsync("/api/notes", new { Subject = "Worker note", Comment = "ok", ProductId = 100 });
+            resp.EnsureSuccessStatusCode();
+            var created = await resp.Content.ReadFromJsonAsync<System.Text.Json.Nodes.JsonObject>();
+            Assert.True((bool)created!["success"]!);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task Create_And_Update_WithTooLongSubject_AreRejected()
+        {
+            var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("admin", "Password1");
+            if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", ExtractCookie(authCookie!, ".OnlineContract.Auth"));
+
+            var create = await client.PostAsJsonAsync("/api/notes", new { Subject = new string('s', 201), Comment = "c", ProductId = 100 });
+            Assert.Equal(System.Net.HttpStatusCode.BadRequest, create.StatusCode);
+
+            var ok = await client.PostAsJsonAsync("/api/notes", new { Subject = new string('s', 200), Comment = "c", ProductId = 100 });
+            var created = await ok.Content.ReadFromJsonAsync<System.Text.Json.Nodes.JsonObject>();
+            Assert.True((bool)created!["success"]!);
+
+            var update = await client.PutAsJsonAsync($"/api/notes/{(int)created["id"]!}", new { Subject = new string('s', 201) });
+            Assert.Equal(System.Net.HttpStatusCode.BadRequest, update.StatusCode);
+        }
+
         private static string ExtractCookie(string setCookieHeader, string cookieName)
         {
             var parts = setCookieHeader.Split(';');

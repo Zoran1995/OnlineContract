@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using System.Security.Claims;
 using OnlineContract.Data;
 using OnlineContract.Helpers;
+using OnlineContract.Infrastructure;
 
 namespace OnlineContract.Controllers
 {
@@ -15,7 +16,8 @@ namespace OnlineContract.Controllers
     public class GroupsController : ControllerBase
     {
         private readonly AppDbContext _db;
-        public GroupsController(AppDbContext db) { _db = db; }
+        private readonly IHostEnvironment _env;
+        public GroupsController(AppDbContext db, IHostEnvironment env) { _db = db; _env = env; }
 
         [HttpGet]
         public async Task<IActionResult> List([FromQuery] string? q, [FromQuery] int page, [FromQuery] int pageSize)
@@ -35,6 +37,8 @@ namespace OnlineContract.Controllers
 
             try
             {
+                // users.js loads every group in one request (pageSize=1000), so the cap stays at 1000.
+                (page, pageSize) = PaginationHelper.Normalize(page, pageSize, maxPageSize: 1000);
                 var query = _db.AxUsers.Where(x => x.IsGroup && !x.IsDeleted && x.IsActive);
                 if (!string.IsNullOrWhiteSpace(q))
                 {
@@ -47,17 +51,17 @@ namespace OnlineContract.Controllers
 
                 var totalCount = await query.CountAsync();
                 var items = await query.OrderBy(x => x.Id)
-                    .Skip(Math.Max(0, (page - 1) * pageSize))
+                    .Skip(PaginationHelper.CalculateSkip(page, pageSize))
                     .Take(pageSize)
                     .Select(x => new { id = x.Id, code = x.Code, fullName = ((x.FirstName ?? "") + " " + (x.LastName ?? "")).Trim() })
                     .ToListAsync();
 
-                return new JsonResult(new { items, totalCount, totalPages = (int)Math.Ceiling(totalCount / (double)pageSize) });
+                return JsonResultHelper.StableJson(_env, new { items, totalCount, totalPages = PaginationHelper.CalculateTotalPages(totalCount, pageSize) });
             }
             catch (Exception ex)
             {
                 await LoggerHelper.LogEventAsync(_db, OnlineContract.Helpers.EventType.Error, "Groups fetch failed", ex.ToString(), 2);
-                return new JsonResult(new { items = Array.Empty<object>(), totalCount = 0, totalPages = 0 });
+                return JsonResultHelper.StableJson(_env, new { items = Array.Empty<object>(), totalCount = 0, totalPages = 0 });
             }
         }
     }

@@ -1,1 +1,0 @@
-// DTO moved to Dtos/StoreUpdateDto.cs (namespace OnlineContract.Dtos)

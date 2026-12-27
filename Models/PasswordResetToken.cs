@@ -7,7 +7,7 @@ namespace OnlineContract.Models
     public class PasswordResetToken
     {
         [Key]
-        [Column("id")]
+        [Column("password_reset_token_id")]
         public int Id { get; set; }
 
         [Column("token")]
@@ -28,7 +28,7 @@ namespace OnlineContract.Models
         [Column("created_dt")]
         public DateTime CreatedDt { get; set; }
 
-        [Column("expiry_dt")]
+        [Column("expires_dt")]
         public DateTime ExpiryDt { get; set; }
 
         [Column("is_used")]

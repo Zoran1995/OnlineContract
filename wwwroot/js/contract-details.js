@@ -5,6 +5,7 @@
   const pageTitle = document.getElementById('pageTitle');
   const pendingBanner = document.getElementById('pendingTasksBanner');
   const pendingBannerText = document.getElementById('pendingTasksText');
+  const pendingTaskLink = document.getElementById('pendingTaskLink');
 
   // Basic details elements
   const contractIdEl = document.getElementById('contractId');
@@ -118,6 +119,109 @@
 
   function setText(el, value) { if (el) el.textContent = (value ?? '').toString(); }
 
+  async function readJsonSafe(res) {
+    try { const j = await res.json(); return (j && typeof j === 'object') ? j : {}; } catch { return {}; }
+  }
+
+  function errorMessageFor(res, j, fallback) {
+    if (j && typeof j.message === 'string' && j.message.trim()) return j.message;
+    if (res && res.status === 403) return 'You are not allowed to perform this action.';
+    if (res && res.status === 404) return 'The record was not found. Please refresh the page.';
+    return fallback;
+  }
+
+  // Shows the new state of everything a workflow change can affect (state, pending-task banner, items and notes)
+  async function refreshContractView() {
+    await loadDetails();
+    await checkPendingTasks();
+    await loadItems();
+    await loadNotes();
+  }
+
+  // The workflow modals are wired once: wiring them on every open made a single click send the change several times.
+  let contractStateModalWired = false;
+  function wireContractStateModal() {
+    if (contractStateModalWired) return;
+    contractStateModalWired = true;
+    const dlg = document.getElementById('contractStateModal');
+    const nextSel = document.getElementById('ctwNextState');
+    const commentEl = document.getElementById('ctwComment');
+    const btnOk = document.getElementById('ctwOk');
+    const btnCancel = document.getElementById('ctwCancel');
+    const btnSet = document.getElementById('ctwSetState');
+    const close = () => { try { dlg?.close(); } catch {} };
+    btnCancel?.addEventListener('click', (ev) => { ev.preventDefault(); close(); });
+    btnOk?.addEventListener('click', (ev) => { ev.preventDefault(); close(); });
+    nextSel?.addEventListener('change', () => { if (btnSet) btnSet.disabled = !nextSel.value; });
+    let busy = false;
+    btnSet?.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      if (busy) return;
+      const val = nextSel?.value ? parseInt(nextSel.value, 10) : NaN;
+      if (!val || Number.isNaN(val)) { try { showToast('warning','Next state is required.'); } catch {} return; }
+      if ((state.contractStateName || '').toLowerCase() === 'draft') { try { showToast('warning','State change is not allowed for Draft contracts.'); } catch {} return; }
+      busy = true;
+      try {
+        const payload = { nextStateId: val, comment: (commentEl?.value || '').trim() };
+        const res = await fetch(`/api/contracts/${encodeURIComponent(state.id)}/state`, {
+          method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload)
+        });
+        if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
+        const j = await readJsonSafe(res);
+        if (!res.ok || j.success === false) {
+          // The modal stays open with the reason, so the user can choose another state
+          try { showToast('error', errorMessageFor(res, j, 'Failed to set state')); } catch {}
+          return;
+        }
+        close();
+        // A write-off that needs approval keeps the state and creates a task; the server message says which case it was
+        try { showToast('info', j.message || 'Contract state has been successfully updated.'); } catch {}
+        await refreshContractView();
+      } catch { try { showToast('error','Failed to set state'); } catch {} }
+      finally { busy = false; }
+    });
+  }
+
+  let itemStateModalWired = false;
+  let itemStateTargetId = null;
+  function wireItemStateModal() {
+    if (itemStateModalWired) return;
+    itemStateModalWired = true;
+    const dlg = document.getElementById('changeStateModal');
+    const nextSel = document.getElementById('cswNextState');
+    const btnOk = document.getElementById('cswOk');
+    const btnCancel = document.getElementById('cswCancel');
+    const btnSet = document.getElementById('cswSetState');
+    const close = () => { try { dlg?.close(); } catch {} };
+    btnCancel?.addEventListener('click', (ev) => { ev.preventDefault(); close(); });
+    btnOk?.addEventListener('click', (ev) => { ev.preventDefault(); close(); });
+    let busy = false;
+    btnSet?.addEventListener('click', async (ev) => {
+      ev.preventDefault();
+      if (busy || !itemStateTargetId) return;
+      const val = nextSel?.value ? parseInt(nextSel.value, 10) : NaN;
+      if (!val || Number.isNaN(val)) { try { showToast('warning','Select next state'); } catch {} return; }
+      busy = true;
+      try {
+        const res = await fetch(`/api/contracts/items/${encodeURIComponent(itemStateTargetId)}/state/set`, {
+          method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+          body: JSON.stringify({ nextStateId: val })
+        });
+        if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
+        const j = await readJsonSafe(res);
+        if (!res.ok || j.success === false) {
+          try { showToast('error', errorMessageFor(res, j, res.status === 400 ? 'Next state not allowed' : 'Failed to set state')); } catch {}
+          return;
+        }
+        close();
+        try { showToast('info','Item state has been successfully updated.'); } catch {}
+        // Reload from the server (same page, same selected item) so the grid shows the saved state
+        await loadItems();
+      } catch { try { showToast('error','Failed to set state'); } catch {} }
+      finally { busy = false; }
+    });
+  }
+
   async function loadDetails() {
     const id = state.id;
     setLoading(true);
@@ -159,6 +263,14 @@
       if (show && pendingBannerText) {
         const count = Number(data.count || 0);
         pendingBannerText.textContent = count > 1 ? 'This contract has tasks in pending state.' : 'This contract has a task in pending state.';
+        
+        // Show task link if taskId is available - opens tasks page with auto-search and auto-open
+        if (pendingTaskLink && data.taskId) {
+          pendingTaskLink.href = `/tasks?taskId=${data.taskId}&autoOpen=1`;
+          pendingTaskLink.classList.remove('hidden');
+        } else if (pendingTaskLink) {
+          pendingTaskLink.classList.add('hidden');
+        }
       }
       // Update button states based on pending tasks
       updateContractStateButton();
@@ -190,6 +302,7 @@
       state.itemsTotalCount = Number(data.totalCount || state.items.length);
       const apiPages = Number(data.totalPages);
       state.itemsTotalPages = (Number.isFinite(apiPages) && apiPages > 0) ? apiPages : Math.max(1, Math.ceil(state.itemsTotalCount / state.itemsPageSize));
+      if (state.selectedItemId && !state.items.some(x => x.id === state.selectedItemId)) state.selectedItemId = null;
       renderItems();
       updateItemsToolbar();
     } catch { try { showToast('error', 'Failed to load items'); } catch {} }
@@ -404,8 +517,17 @@
         const body = { Subject: subj, Comment: comm, ContractId: id, ProductId: null, IsActive: isActive };
         res = await fetch(`/api/notes/${encodeURIComponent(editId)}`, { method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(body) });
         if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const j = await readJsonSafe(res);
+        if (!res.ok || j.success === false) {
+          // The modal stays open so the entered text is not lost
+          try { showToast('error', errorMessageFor(res, j, 'Failed to save note.')); } catch {}
+          return;
+        }
         try { showToast('info', 'Note has been successfully updated.'); } catch {}
+        try { noteModal.close(); } catch {}
+        // Stay on the same page so the edited note stays visible
+        await loadNotes();
+        return;
       } else {
         const payload = {
           add: [ { comment: comm, subject: subj, isActive } ],
@@ -416,7 +538,11 @@
         };
         res = await fetch(`/api/contracts/${encodeURIComponent(id)}/notes`, { method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload) });
         if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const j = await readJsonSafe(res);
+        if (!res.ok || j.success === false) {
+          try { showToast('error', errorMessageFor(res, j, 'Failed to save note.')); } catch {}
+          return;
+        }
         try { showToast('info', 'Note has been successfully added.'); } catch {}
       }
       try { noteModal.close(); } catch {}
@@ -434,10 +560,19 @@
     try {
       const res = await fetch(`/api/contracts/${encodeURIComponent(state.id)}/notes`, { method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload) });
       if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
-      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const j = await readJsonSafe(res);
+      if (!res.ok || j.success === false) {
+        try { showToast('error', errorMessageFor(res, j, 'Failed to delete note.')); } catch {}
+        return;
+      }
       try { showToast('info', 'The note was deleted successfully.'); } catch {}
       state.selectedNoteId = null;
       await loadNotes();
+      if (!(state.notes || []).length && state.notesPage > 1) {
+        // The deleted note was the only one on the last page
+        state.notesPage = Math.max(1, state.notesPage - 1);
+        await loadNotes();
+      }
     } catch { try { showToast('error', 'Failed to delete note.'); } catch {} }
   }
 
@@ -457,12 +592,12 @@
       e.preventDefault();
       if (state.hasPendingTasks) { try { showToast('warning','State changes are disabled while pending tasks exist.'); } catch {} return; }
       if ((state.contractStateName || '').toLowerCase() === 'draft') { try { showToast('warning','State change is not allowed for Draft contracts.'); } catch {} return; }
+      wireContractStateModal();
       const dlg = document.getElementById('contractStateModal');
       const cur = document.getElementById('ctwCurrentState');
       const nextSel = document.getElementById('ctwNextState');
       const commentEl = document.getElementById('ctwComment');
       const btnOk = document.getElementById('ctwOk');
-      const btnCancel = document.getElementById('ctwCancel');
       const btnSet = document.getElementById('ctwSetState');
 
       // Load modal data (current + next states)
@@ -489,75 +624,22 @@
           } else {
             if (btnSet) btnSet.disabled = true;
           }
-          nextSel.addEventListener('change', () => {
-            const val = nextSel.value;
-            if (btnSet) btnSet.disabled = !val;
-          });
         }
-        if (btnOk) btnOk.disabled = true;
+        // OK only closes the modal (Set State applies the change)
+        if (btnOk) btnOk.disabled = false;
         if (commentEl) commentEl.value = '';
       } catch { try { showToast('error','Failed to load workflow'); } catch {} return; }
 
       try { dlg.showModal(); } catch {}
-      btnCancel?.addEventListener('click', (ev) => { ev.preventDefault(); try { dlg.close(); } catch {} });
-      btnOk?.addEventListener('click', (ev) => { ev.preventDefault(); try { dlg.close(); } catch {} });
-      dlg?.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { try { dlg.close(); } catch {} } });
-
-      btnSet?.addEventListener('click', async (ev) => {
-        ev.preventDefault();
-        try {
-          const val = nextSel?.value ? parseInt(nextSel.value,10) : NaN;
-          if (!val || Number.isNaN(val)) { try { showToast('warning','Next state is required.'); } catch {} return; }
-          if ((state.contractStateName || '').toLowerCase() === 'draft') { try { showToast('warning','State change is not allowed for Draft contracts.'); } catch {} return; }
-          const payload = { nextStateId: val, comment: (commentEl?.value || '').trim() };
-          const res = await fetch(`/api/contracts/${encodeURIComponent(state.id)}/state`, {
-            method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body: JSON.stringify(payload)
-          });
-          if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
-          if (res.status === 400) { const j = await res.json(); try { showToast('error', j.message || 'Selected next state is not allowed.'); } catch {} return; }
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const j = await res.json();
-          // Update state button, reload notes
-          state.contractStateName = String(j.newStateName || state.contractStateName || '');
-          if (btnContractState) btnContractState.innerHTML = `<span class="material-icons" aria-hidden="true">swap_horiz</span><span>${state.contractStateName || '—'}</span>`;
-          await loadNotes();
-          // Refresh modal data to reflect new current/next states
-          try {
-            const res2 = await fetch(`/api/contracts/${encodeURIComponent(state.id)}/state/modal-data`, { method: 'GET', credentials: 'include', headers: { 'Accept': 'application/json' } });
-            if (res2.ok) {
-              const data2 = await res2.json();
-              if (cur) cur.value = String(data2.currentStateName || '');
-              if (nextSel) {
-                nextSel.innerHTML = '';
-                (data2.nextStates || []).forEach(ns => {
-                  const opt = document.createElement('option');
-                  opt.value = String(ns.id);
-                  opt.textContent = String(ns.name || '');
-                  nextSel.appendChild(opt);
-                });
-                const disabled2 = (!data2.nextStates || data2.nextStates.length === 0);
-                nextSel.disabled = disabled2;
-                if (!disabled2 && nextSel.options.length > 0) { nextSel.selectedIndex = 0; if (btnSet) btnSet.disabled = false; }
-                else { if (btnSet) btnSet.disabled = true; }
-              }
-              if (commentEl) commentEl.value = '';
-            }
-          } catch {}
-          // Enable OK
-          if (btnOk) btnOk.disabled = false;
-          try { showToast('info','Contract state has been successfully updated.'); } catch {}
-        } catch { try { showToast('error','Failed to set state'); } catch {} }
-      });
     });
     btnChangeState?.addEventListener('click', async (e) => {
       e.preventDefault();
       const item = (state.items || []).find(x => x.id === state.selectedItemId);
       if (!item) return;
+      wireItemStateModal();
       const dlg = document.getElementById('changeStateModal');
       const cur = document.getElementById('cswCurrentState');
       const nextSel = document.getElementById('cswNextState');
-      const btnOk = document.getElementById('cswOk');
-      const btnCancel = document.getElementById('cswCancel');
       const btnSet = document.getElementById('cswSetState');
 
       // Fetch modal data (current + next states)
@@ -586,34 +668,8 @@
         return;
       }
 
+      itemStateTargetId = item.id;
       try { dlg.showModal(); } catch {}
-      btnCancel?.addEventListener('click', (ev) => { ev.preventDefault(); try { dlg.close(); } catch {} });
-      btnOk?.addEventListener('click', (ev) => { ev.preventDefault(); try { dlg.close(); } catch {} });
-      dlg?.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { try { dlg.close(); } catch {} } });
-
-      btnSet?.addEventListener('click', async (ev) => {
-        ev.preventDefault();
-        try {
-          const val = nextSel?.value ? parseInt(nextSel.value,10) : NaN;
-          if (!val || Number.isNaN(val)) { try { showToast('warning','Select next state'); } catch {} return; }
-          const res = await fetch(`/api/contracts/items/${encodeURIComponent(item.id)}/state/set`, {
-            method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            body: JSON.stringify({ nextStateId: val })
-          });
-          if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
-          if (res.status === 400) { const j = await res.json(); try { showToast('error', j.message || 'Next state not allowed'); } catch {} return; }
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          const j = await res.json();
-          // Update the selected row
-          item.itemStateText = j.newStateName || item.itemStateText;
-          // Re-render items to reflect change
-          renderItems();
-          try { showToast('info','Item state has been successfully updated.'); } catch {}
-          try { dlg.close(); } catch {}
-        } catch {
-          try { showToast('error','Failed to set state'); } catch {}
-        }
-      });
     });
     itemsPrev?.addEventListener('click', () => { if (state.itemsPage > 1) { state.itemsPage--; loadItems(); } });
     itemsNext?.addEventListener('click', () => { const p = Math.max(1, Number(state.itemsTotalPages||1)); if (state.itemsPage < p) { state.itemsPage++; loadItems(); } });
@@ -635,7 +691,7 @@
         if (noteProductId) { noteProductId.value = ''; noteProductId.disabled = true; }
         if (noteContractId) { noteContractId.value = String(state.id || ''); noteContractId.disabled = true; }
         if (noteActive) { noteActive.checked = !!data.isActive; noteActive.disabled = isSystem ? true : false; }
-        if (noteModalTitle) noteModalTitle.textContent = (isSystem ? 'View Note' : 'Edit Note') + (data?.id ? `${data.id}` : '');
+        if (noteModalTitle) noteModalTitle.textContent = (isSystem ? 'View Note ' : 'Edit Note ') + (data?.id ? `${data.id}` : '');
         if (noteModal) { noteModal.dataset.mode = isSystem ? 'view' : 'edit'; noteModal.dataset.editId = String(data.id || ''); noteModal.dataset.editStamp = String(data.stamp || ''); }
         if (noteSave) {
           if (isSystem) { noteSave.disabled = true; noteSave.classList.add('hidden'); }
