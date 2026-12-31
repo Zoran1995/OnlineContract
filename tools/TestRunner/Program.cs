@@ -39,13 +39,16 @@ class Program
             }
         }
 
+        ForgotPasswordService CreateSvc(AppDbContext db, MemoryCache cache, FakeEmailService emailSvc)
+            => new ForgotPasswordService(config, db, cache, emailSvc);
+
         await RunCase("InvalidEmail_Returns400", async () =>
         {
             var opts = new DbContextOptionsBuilder<AppDbContext>().UseInMemoryDatabase("runner1").Options;
             using var db = new AppDbContext(opts);
             var cache = new MemoryCache(new MemoryCacheOptions());
             var emailSvc = new FakeEmailService();
-            var svc = new ForgotPasswordService(config);
+            var svc = CreateSvc(db, cache, emailSvc);
             var (status, message) = await svc.HandleAsync(db, "not-an-email", "127.0.0.1", cache, emailSvc);
             return status == 400 && message == "Invalid email.";
         });
@@ -56,7 +59,7 @@ class Program
             using var db = new AppDbContext(opts);
             var cache = new MemoryCache(new MemoryCacheOptions());
             var emailSvc = new FakeEmailService();
-            var svc = new ForgotPasswordService(config);
+            var svc = CreateSvc(db, cache, emailSvc);
             var (status, message) = await svc.HandleAsync(db, "missing@example.com", "127.0.0.1", cache, emailSvc);
             return status == 404 && message == "Account with this email doesn't exist. Please create a new account." && emailSvc.SentCount == 0;
         });
@@ -69,7 +72,7 @@ class Program
             await db.SaveChangesAsync();
             var cache = new MemoryCache(new MemoryCacheOptions());
             var emailSvc = new FakeEmailService();
-            var svc = new ForgotPasswordService(config);
+            var svc = CreateSvc(db, cache, emailSvc);
             var (status, message) = await svc.HandleAsync(db, " user@example.com ", "127.0.0.1", cache, emailSvc);
             return status == 200 && message == "We sent reset instructions to your email." && emailSvc.SentCount == 1;
         });

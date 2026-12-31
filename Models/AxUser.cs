@@ -11,19 +11,19 @@ namespace OnlineContract.Models
         public int Id { get; set; }
 
         [Column("first_name")]
-        [MaxLength(100)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserFirstName)]
         public string FirstName { get; set; } = string.Empty;
 
         [Column("last_name")]
-        [MaxLength(100)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserLastName)]
         public string LastName { get; set; } = string.Empty;
 
         [Column("code")]
-        [MaxLength(50)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserCode)]
         public string Code { get; set; } = string.Empty;
 
         [Column("password")]
-        [MaxLength(200)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserPassword)]
         public string Password { get; set; } = string.Empty;
 
         [Column("is_active")]
@@ -33,26 +33,26 @@ namespace OnlineContract.Models
         public bool IsDeleted { get; set; }
 
         [Column("phone_number")]
-        [MaxLength(50)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserPhone)]
         public string Phone { get; set; } = "";
 
         [Column("email")]
-        [MaxLength(150)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserEmail)]
         public string? Email { get; set; }
 
         [Column("role_id")]
         public int RoleId { get; set; } = 0;
 
         [Column("city")]
-        [MaxLength(100)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserCity)]
         public string? City { get; set; }
 
         [Column("street_address")]
-        [MaxLength(200)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserStreetAddress)]
         public string? StreetAddress { get; set; }
 
         [Column("postal_code")]
-        [MaxLength(20)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.UserPostalCode)]
         public string? PostalCode { get; set; }
 
         [Column("last_login_dt")]

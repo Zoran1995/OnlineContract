@@ -1,0 +1,1096 @@
+name: Promote develop to main
+run-name: "Promote develop to main up to ${{ inputs.target_sha }} (${{ inputs.dry_run && 'dry run' || 'promotion' }})"
+
+# Manual only: a merge into develop never starts a promotion.
+#
+# Promotes develop into main up to and including target_sha, the merge commit of a pull request merged into develop.
+# The develop pull requests merged before it are promoted with it; later ones stay on develop. The App opens a pull
+# request from the immutable branch promote/<target_sha> into main, waits for that pull request's own CI run and merges
+# it with a merge commit through the REST API only after every check below has passed. Nothing is ever pushed to main.
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Full 40-character SHA of the merge commit of a pull request merged into develop (promoted together with every earlier develop pull request)
+        type: string
+        required: true
+      dry_run:
+        description: Dry run - validate and report the plan without creating a branch or pull request, merging or deleting anything
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  # One promotion at a time. A newer run waits; it never cancels a running promotion.
+  group: promote-main
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  promote:
+    name: Promote develop to main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Holds the App private key; the environment only accepts runs from develop.
+    environment: promotion
+    # GITHUB_TOKEN only reads. Every write uses the App installation token.
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    env:
+      DRY_RUN: ${{ inputs.dry_run }}
+      # Passed through the environment only: the input is never expanded into a script.
+      TARGET_SHA: ${{ inputs.target_sha }}
+      DEVELOP_BRANCH: develop
+      MAIN_BRANCH: main
+      CI_WORKFLOW: ci.yml
+      REQUIRED_CHECK: All Tests
+      # GitHub Actions' App ID: main's ruleset accepts the required check only from this source.
+      GITHUB_ACTIONS_APP_ID: '15368'
+      BOT_LOGIN: ${{ vars.PROMOTION_BOT_LOGIN }}
+    steps:
+      - name: Check the trigger and prepare helpers
+        env:
+          APP_CLIENT_ID: ${{ vars.PROMOTION_APP_CLIENT_ID }}
+        run: |
+          stop() { echo "::error::$*"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || stop "Promotion can only be started manually."
+          [ "$GITHUB_REF" = "refs/heads/$DEVELOP_BRANCH" ] || stop "Start this workflow from $DEVELOP_BRANCH, not $GITHUB_REF."
+          [[ "$DRY_RUN" == true || "$DRY_RUN" == false ]] || stop "dry_run must be true or false, got '$DRY_RUN'."
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            # Not echoed as given: the input could contain workflow commands.
+            stop "target_sha must be the full 40-character lowercase SHA of a $DEVELOP_BRANCH merge commit; got ${#TARGET_SHA} character(s): '$(printf '%s' "$TARGET_SHA" | tr -c '0-9A-Za-z' '?' | cut -c1-80)'."
+          fi
+          [ -n "$APP_CLIENT_ID" ] || stop "Repository variable PROMOTION_APP_CLIENT_ID is not set."
+          [[ "$BOT_LOGIN" =~ ^[a-z0-9][a-z0-9-]*\[bot\]$ ]] || stop "Repository variable PROMOTION_BOT_LOGIN must be '<app-slug>[bot]', got '$BOT_LOGIN'."
+
+          # Helpers shared by the following steps. Written from this workflow only; contains no secrets.
+          cat > "$RUNNER_TEMP/promote-lib.sh" << 'LIB'
+          set -euo pipefail
+          trap 'echo "::error::Unexpected failure at line $LINENO of this step (exit status $?)."' ERR
+          API_ERR="$RUNNER_TEMP/promote-api-error.txt"
+          # The develop pull requests that the promotion includes, and the later ones that it leaves on develop.
+          # shellcheck disable=SC2034 # Used by the steps that source this file.
+          INCLUDED_FILE="$RUNNER_TEMP/promote-included.jsonl"
+          # shellcheck disable=SC2034
+          LATER_FILE="$RUNNER_TEMP/promote-later.jsonl"
+
+          summary() { printf '%s\n' "$@" >> "$GITHUB_STEP_SUMMARY"; }
+
+          fail() {
+            echo "::error::$*"
+            summary "**Promotion stopped:** $*"
+            exit 1
+          }
+
+          is_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
+
+          uri() { jq -rn --arg s "$1" '$s | @uri'; }
+
+          # Waits $1 seconds. Unlike a sleep in the foreground, the wait ends at once when a trapped signal arrives.
+          pause() { sleep "$1" & wait "$!"; }
+
+          # gh_api TOKEN ARGS... runs "gh api ARGS..." and prints the response body. Rate limits and
+          # transient errors are retried. Returns 0 on success, 4 on HTTP 404, 22 on HTTP 422 and
+          # 1 on any other failure; gh's error message is left in $API_ERR.
+          gh_api() {
+            local token="$1" attempt out
+            shift
+            for attempt in 1 2 3 4 5; do
+              if out="$(GH_TOKEN="$token" gh api "$@" 2> "$API_ERR")"; then
+                printf '%s\n' "$out"
+                return 0
+              fi
+              if grep -q 'HTTP 404' "$API_ERR"; then return 4; fi
+              if grep -q 'HTTP 422' "$API_ERR"; then return 22; fi
+              if grep -qiE 'HTTP 429|rate limit' "$API_ERR"; then
+                echo "GitHub API rate limit reached; waiting 60 seconds (attempt $attempt of 5)." >&2
+                pause 60
+              elif grep -qiE 'HTTP 5[0-9][0-9]|error connecting|connection reset|timeout|unexpected EOF|TLS handshake' "$API_ERR"; then
+                echo "Transient GitHub API error; retrying (attempt $attempt of 5)." >&2
+                pause $((attempt * 5))
+              else
+                break
+              fi
+            done
+            echo "GitHub API call failed: $1" >&2
+            sed 's/^/  /' "$API_ERR" >&2
+            return 1
+          }
+
+          read_api() { gh_api "$READ_TOKEN" "$@"; }
+          bot_api() { gh_api "$BOT_TOKEN" "$@"; }
+
+          # Prints the commit that a branch points to.
+          branch_sha() {
+            local json sha
+            json="$(read_api "repos/$GITHUB_REPOSITORY/git/ref/heads/$1")" || return 1
+            sha="$(jq -r 'if .object.type == "commit" then .object.sha else "" end' <<< "$json")" || return 1
+            is_sha "$sha" || return 1
+            printf '%s\n' "$sha"
+          }
+
+          # Prints the commits of comparison $1 as {sha, parents}, one per line, if GitHub returns all $2 of them.
+          compare_commits() {
+            local list
+            list="$(read_api "repos/$GITHUB_REPOSITORY/compare/$1?per_page=100" --paginate --jq '.commits[] | {sha, parents: [.parents[].sha]}')" || return 1
+            [ "$(jq -s 'length' <<< "$list")" -eq "$2" ] || return 1
+            printf '%s\n' "$list"
+          }
+
+          # Follows first parents from commit $1 through the commits on stdin and prints {chain, stop, stop_in}: chain
+          # lists the commits passed on the way, newest first; stop is the first commit that is not on stdin, unless the
+          # history ends first (stop is then a root commit on stdin and stop_in is true).
+          first_parent_walk() {
+            jq -cs --arg start "$1" 'map({key: .sha, value: .parents}) | from_entries as $p
+              | [$start | recurse(. as $c | ($p[$c] // [])[0] // empty)] as $walk
+              | {chain: $walk[:-1], stop: $walk[-1], stop_in: ($p[$walk[-1]] != null)}'
+          }
+
+          # Succeeds if commit $1 is on the first-parent history of commit $2.
+          on_first_parent_history() {
+            local cmp count commits
+            [ "$1" != "$2" ] || return 0
+            cmp="$(read_api "repos/$GITHUB_REPOSITORY/compare/$1...$2")" || return 1
+            jq -e '.status == "ahead" and .behind_by == 0' <<< "$cmp" > /dev/null || return 1
+            count="$(jq -r '.total_commits' <<< "$cmp")"
+            commits="$(compare_commits "$1...$2" "$count")" || return 1
+            first_parent_walk "$2" <<< "$commits" | jq -e --arg c "$1" '.stop == $c and (.stop_in | not)' > /dev/null
+          }
+
+          # Stops the promotion if main moved after the validation, or if the target is no longer on the first-parent history
+          # of develop. develop may move on: a pull request merged into develop later changes neither the target nor what is
+          # promoted, so it does not stop the promotion.
+          recheck_branches() {
+            local now
+            now="$(branch_sha "$MAIN_BRANCH")" || fail "Could not read $MAIN_BRANCH."
+            [ "$now" = "$MAIN_SHA" ] || fail "$MAIN_BRANCH moved from $MAIN_SHA to $now during the promotion. Nothing more was changed; start the promotion again to validate against the new $MAIN_BRANCH."
+            now="$(branch_sha "$DEVELOP_BRANCH")" || fail "Could not read $DEVELOP_BRANCH."
+            if [ "$now" = "$DEVELOP_SHA" ] || [ "$now" = "${DEVELOP_CHECKED:-}" ]; then return 0; fi
+            on_first_parent_history "$SHA" "$now" \
+              || fail "$DEVELOP_BRANCH moved from $DEVELOP_SHA to $now, and $SHA is no longer confirmed on its first-parent history. Nothing more was changed; investigate $DEVELOP_BRANCH before promoting."
+            DEVELOP_CHECKED="$now"
+            echo "$DEVELOP_BRANCH moved from $DEVELOP_SHA to $now; $SHA is still on its first-parent history, so the promotion of $SHA continues and the later pull requests stay on $DEVELOP_BRANCH."
+          }
+
+          # First call of every step before the merge that writes.
+          require_real_run() {
+            [ "$DRY_RUN" = false ] || fail "Internal error: a write step was reached in a dry run."
+            [ "$SETTINGS_OK" = true ] || fail "Internal error: a write step was reached although the repository settings were not verified."
+            if ! is_sha "$SHA" || ! is_sha "$MAIN_SHA" || ! is_sha "$DEVELOP_SHA" || [ "$SHA" != "$TARGET_SHA" ]; then
+              fail "Internal error: unexpected commit details from the validation step."
+            fi
+          }
+
+          # Prints the open pull requests into main, one JSON object per line.
+          open_pulls_into_main() {
+            read_api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$MAIN_BRANCH&per_page=100" --paginate \
+              --jq '.[] | {number, url: .html_url, head_ref: .head.ref, head_repo: (.head.repo.full_name // ""), user_id: .user.id}'
+          }
+
+          # Reads open_pulls_into_main output; prints the promotion pull requests whose branch is not $1.
+          other_promotions() {
+            jq -rs --arg repo "$GITHUB_REPOSITORY" --arg branch "$1" \
+              '[.[] | select(.head_repo == $repo and (.head_ref | startswith("promote/")) and .head_ref != $branch)
+                    | "#\(.number) (\(.head_ref)) \(.url)"] | join(", ")'
+          }
+
+          # Prints every ci.yml run of commit $1, one JSON object per line.
+          ci_runs() {
+            read_api "repos/$GITHUB_REPOSITORY/actions/workflows/$CI_WORKFLOW/runs?head_sha=$1&per_page=100&exclude_pull_requests=true" \
+              --paginate --jq '.workflow_runs[]'
+          }
+
+          # Prints the 'All Tests' check runs of GitHub Actions for commit $1, one JSON object per line.
+          list_checks() {
+            read_api "repos/$GITHUB_REPOSITORY/commits/$1/check-runs?check_name=$(uri "$REQUIRED_CHECK")&app_id=$GITHUB_ACTIONS_APP_ID&filter=all&per_page=100" \
+              --paginate --jq '.check_runs[]'
+          }
+
+          # Prints the newest 'All Tests' check run of GitHub Actions for commit $2 in check suite $1 from the check runs
+          # on stdin, or {}.
+          suite_check() {
+            jq -cs --argjson suite "$1" --arg sha "$2" --arg name "$REQUIRED_CHECK" --argjson app "$GITHUB_ACTIONS_APP_ID" \
+              '[.[] | select(.check_suite.id == $suite and .head_sha == $sha and .name == $name and .app.id == $app)] | max_by(.id) // {}'
+          }
+
+          # Prints one line for each way in which main is not protected as a promotion requires, or nothing. Only the
+          # App may merge into main: a ruleset with nothing but the update rule, which the App alone may bypass and only
+          # for pull requests. Every other rule of main stays in rulesets without that rule, so the App's bypass never
+          # skips them. Who may bypass a ruleset is visible to administrators only and is not checked here.
+          main_rule_problems() {
+            local rules
+            if ! rules="$(read_api "repos/$GITHUB_REPOSITORY/rules/branches/$MAIN_BRANCH?per_page=100" --paginate --jq '.[]')"; then
+              echo "the rules that apply to $MAIN_BRANCH could not be read"
+              return 0
+            fi
+            jq -rs --arg check "$REQUIRED_CHECK" --argjson app "$GITHUB_ACTIONS_APP_ID" '
+              . as $rules
+              | [$rules[] | select(.type == "update") | .ruleset_id] as $update
+              | [$rules[] | . as $r | select($update | any(.[]; . == $r.ruleset_id) | not)] as $others
+              | ([$rules[] | . as $r | select($update | any(.[]; . == $r.ruleset_id)) | .type] | unique) as $with_update
+              | (if ($update | length) == 0 then "no ruleset restricts updates, so everyone with write access can merge into it, not only the App" else empty end),
+                (if ($update | length) > 0 and $with_update != ["update"]
+                 then "the ruleset that restricts updates also has the rules \($with_update - ["update"] | join(", ")), which the App would bypass with it" else empty end),
+                (if any($others[]; .type == "pull_request" and .parameters.allowed_merge_methods == ["merge"]) then empty
+                 else "no pull request rule that allows merge commits only" end),
+                (if any($others[]; .type == "required_status_checks"
+                     and any((.parameters.required_status_checks // [])[]; .context == $check and .integration_id == $app)) then empty
+                 else "\u0027\($check)\u0027 from GitHub Actions is not a required status check" end),
+                (if any($others[]; .type == "non_fast_forward") then empty else "force pushes are not blocked" end),
+                (if any($others[]; .type == "deletion") then empty else "its deletion is not blocked" end)' <<< "$rules"
+          }
+          LIB
+
+      - name: Validate the target, develop and main
+        id: validate
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          repo="$GITHUB_REPOSITORY"
+          target="$TARGET_SHA"
+          branch="promote/$target"
+          is_sha "$target" || fail "Internal error: target_sha was not checked."
+          : > "$INCLUDED_FILE"
+          : > "$LATER_FILE"
+
+          # Prints {number, title, author} of the one pull request that GitHub merged into develop as merge commit $1,
+          # whose parents are the JSON array $2: two parents, the second being the pull request's head. Otherwise prints
+          # why $1 is not such a merge commit and fails. Commit messages and branch names are not trusted.
+          develop_pr_of() {
+            local sha="$1" parents="$2" listed numbers pr why
+            listed="$(read_api "repos/$repo/commits/$sha/pulls?per_page=100" --paginate --jq '.[] | {number, merge_commit_sha, merged_at}')" \
+              || { echo "could not be checked: its pull requests could not be listed"; return 1; }
+            numbers="$(jq -rs --arg sha "$sha" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null) | .number] | unique | map(tostring) | join(" ")' <<< "$listed")"
+            [[ "$numbers" =~ ^[0-9]+$ ]] || { echo "is not the merge commit of exactly one merged pull request (found: ${numbers:-none})"; return 1; }
+            pr="$(read_api "repos/$repo/pulls/$numbers")" || { echo "could not be checked: pull request #$numbers could not be read"; return 1; }
+            why="$(jq -r --arg sha "$sha" --arg base "$DEVELOP_BRANCH" --arg repo "$repo" --argjson parents "$parents" '
+              if .merged != true or .merged_at == null or .merge_commit_sha != $sha then "is not the merge commit of #\(.number) according to GitHub"
+              elif .base.repo.full_name != $repo or .base.ref != $base then "is the merge commit of #\(.number), which was merged into \(.base.repo.full_name // "another repository"):\(.base.ref), not into \($base)"
+              elif ($parents | length) != 2 then "was made by squashing or rebasing #\(.number) (\($parents | length) parent(s)); only merge commits can be promoted"
+              elif $parents[1] != .head.sha then "has the second parent \($parents[1]), not the head \(.head.sha) of #\(.number)"
+              else "" end' <<< "$pr")"
+            [ -z "$why" ] || { echo "$why"; return 1; }
+            jq -c '{number, title: (.title | gsub("[[:cntrl:]]"; " ") | .[0:120]), author: .user.login}' <<< "$pr"
+          }
+
+          # The App's bot account. GraphQL shows its login without "[bot]", so its pull requests are matched by numeric ID.
+          bot_user="$(read_api "users/$(uri "$BOT_LOGIN")")" || fail "Could not look up $BOT_LOGIN."
+          jq -e --arg login "$BOT_LOGIN" '.login == $login and .type == "Bot"' <<< "$bot_user" > /dev/null \
+            || fail "$BOT_LOGIN is not a GitHub App bot account."
+          bot_id="$(jq -r '.id' <<< "$bot_user")"
+          [[ "$bot_id" =~ ^[0-9]+$ ]] || fail "Unexpected user ID for $BOT_LOGIN."
+          echo "bot_id=$bot_id" >> "$GITHUB_OUTPUT"
+
+          # develop and main are resolved exactly once. Before the merge, main must be unchanged; develop may move on, as long
+          # as the target stays on its first-parent history.
+          develop_sha="$(branch_sha "$DEVELOP_BRANCH")" || fail "Could not resolve $DEVELOP_BRANCH."
+          main_sha="$(branch_sha "$MAIN_BRANCH")" || fail "Could not resolve $MAIN_BRANCH."
+          printf '%s\n' "Target: $target" "$DEVELOP_BRANCH: $develop_sha" "$MAIN_BRANCH: $main_sha"
+          printf '%s\n' "develop_sha=$develop_sha" "main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+
+          # 1. target_sha is a commit of this repository ...
+          rc=0
+          target_commit="$(read_api "repos/$repo/git/commits/$target")" || rc=$?
+          [ "$rc" -ne 4 ] || fail "target_sha $target is not a commit of $repo."
+          [ "$rc" -eq 0 ] || fail "Could not read commit $target."
+          jq -e --arg sha "$target" '.sha == $sha' <<< "$target_commit" > /dev/null || fail "GitHub returned another commit for $target."
+
+          # 2. ... on develop's first-parent history: one of develop's own merges, not a commit of a merged branch.
+          later=()
+          if [ "$target" != "$develop_sha" ]; then
+            rc=0
+            cmp="$(read_api "repos/$repo/compare/$target...$develop_sha")" || rc=$?
+            case "$rc" in
+              0) jq -e '.status == "ahead" and .behind_by == 0' <<< "$cmp" > /dev/null \
+                   || fail "$target is not in the history of $DEVELOP_BRANCH ($develop_sha). Only $DEVELOP_BRANCH merge commits can be promoted." ;;
+              4) fail "$target has no history in common with $DEVELOP_BRANCH." ;;
+              *) fail "Could not compare $target with $DEVELOP_BRANCH." ;;
+            esac
+            count="$(jq -r '.total_commits' <<< "$cmp")"
+            commits="$(compare_commits "$target...$develop_sha" "$count")" || fail "Could not list the $count commit(s) that $DEVELOP_BRANCH has after $target."
+            walk="$(first_parent_walk "$develop_sha" <<< "$commits")"
+            jq -e --arg target "$target" '.stop == $target and (.stop_in | not)' <<< "$walk" > /dev/null \
+              || fail "$target is in the history of $DEVELOP_BRANCH but not on its first-parent history: it came in with a merged branch. Use the merge commit of the pull request that merged it into $DEVELOP_BRANCH."
+            mapfile -t later < <(jq -r '.chain | reverse | .[]' <<< "$walk")
+          fi
+
+          # 3. ... and the merge commit of exactly one pull request merged into develop with a merge commit.
+          target_parents="$(jq -c '[.parents[].sha]' <<< "$target_commit")"
+          target_pr="$(develop_pr_of "$target" "$target_parents")" || fail "$target cannot be promoted: it $target_pr."
+          target_number="$(jq -r '.number' <<< "$target_pr")"
+          echo "target_pr=$target_number" >> "$GITHUB_OUTPUT"
+          echo "$target is the merge commit of #$target_number into $DEVELOP_BRANCH; ${#later[@]} later $DEVELOP_BRANCH merge(s) are not promoted."
+
+          # 4. Already promoted: main contains target_sha. Nothing is merged; the promote branch of an earlier promotion
+          #    is deleted if that promotion left it (after the checks of the last step).
+          rc=0
+          forward="$(read_api "repos/$repo/compare/$main_sha...$target")" || rc=$?
+          [ "$rc" -ne 4 ] || fail "$MAIN_BRANCH and $target have no common history."
+          [ "$rc" -eq 0 ] || fail "Could not compare $MAIN_BRANCH with $target."
+          status="$(jq -r '.status' <<< "$forward")"
+          case "$status" in
+            identical | behind)
+              echo "::notice::Nothing to promote: $MAIN_BRANCH already contains $target (#$target_number)."
+              summary "### Nothing to promote" "" "\`$MAIN_BRANCH\` already contains \`$target\` (#$target_number)."
+              cleanup=false
+              cleanup_pr=""
+              cleanup_merge_sha=""
+              rc=0
+              ref="$(read_api "repos/$repo/git/ref/heads/$branch")" || rc=$?
+              if [ "$rc" -eq 0 ]; then
+                jq -e --arg sha "$target" '.object.type == "commit" and .object.sha == $sha' <<< "$ref" > /dev/null \
+                  || fail "$branch exists but does not point to $target. Promote branches are immutable; investigate before promoting again."
+                closed="$(read_api "repos/$repo/pulls?state=closed&base=$MAIN_BRANCH&head=$(uri "${repo%%/*}:$branch")&per_page=100" --paginate \
+                  --jq '.[] | {number, merged_at, merge_commit_sha, head_ref: .head.ref, head_sha: .head.sha, head_repo: (.head.repo.full_name // ""), user_id: .user.id}')" \
+                  || fail "Could not list the pull requests of $branch."
+                merged="$(jq -cs --arg branch "$branch" --arg sha "$target" --arg repo "$repo" --argjson bot "$bot_id" \
+                  '[.[] | select(.merged_at != null and .head_ref == $branch and .head_sha == $sha and .head_repo == $repo and .user_id == $bot)]' <<< "$closed")"
+                if [ "$(jq 'length' <<< "$merged")" -eq 1 ]; then
+                  cleanup=true
+                  cleanup_pr="$(jq -r '.[0].number' <<< "$merged")"
+                  cleanup_merge_sha="$(jq -r '.[0].merge_commit_sha' <<< "$merged")"
+                  echo "$branch is left from promotion #$cleanup_pr."
+                else
+                  echo "::warning::$branch exists, but no single merged promotion pull request of $target by $BOT_LOGIN was found, so it is kept."
+                fi
+              elif [ "$rc" -ne 4 ]; then
+                fail "Could not check whether $branch exists."
+              fi
+              printf '%s\n' "promote=false" "cleanup=$cleanup" "cleanup_pr=$cleanup_pr" "cleanup_merge_sha=$cleanup_merge_sha" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+            ahead | diverged) ;;
+            *) fail "Unexpected comparison status '$status' between $MAIN_BRANCH and $target." ;;
+          esac
+
+          # 5. The promotion adds the commits of target_sha's history that main does not have. Following first parents
+          #    from target_sha, these must all be merge commits of develop pull requests (no direct commits, no squash or
+          #    rebase results, no merges into other branches), up to the last develop commit that main already has.
+          ahead="$(jq -r '.total_commits' <<< "$forward")"
+          [[ "$ahead" =~ ^[1-9][0-9]*$ ]] || fail "GitHub reported '$ahead' commits between $MAIN_BRANCH and $target."
+          commits="$(compare_commits "$main_sha...$target" "$ahead")" || fail "Could not list the $ahead commit(s) that $target would add to $MAIN_BRANCH."
+          walk="$(first_parent_walk "$target" <<< "$commits")"
+          jq -e '.stop_in | not' <<< "$walk" > /dev/null || fail "The first-parent history of $target never reaches a commit that $MAIN_BRANCH contains."
+          boundary="$(jq -r '.stop' <<< "$walk")"
+          mapfile -t chain < <(jq -r '.chain | reverse | .[]' <<< "$walk")
+          { [ "${#chain[@]}" -ge 1 ] && [ "${chain[-1]}" = "$target" ]; } || fail "Internal error: $target is not the last commit to promote."
+          [ "${#chain[@]}" -le 300 ] || fail "$target would promote ${#chain[@]} $DEVELOP_BRANCH merges at once; promote an earlier merge commit first."
+          for commit in "${chain[@]}"; do
+            if [ "$commit" = "$target" ]; then
+              info="$target_pr"
+            else
+              parents="$(jq -c --arg c "$commit" 'select(.sha == $c) | .parents' <<< "$commits")"
+              info="$(develop_pr_of "$commit" "$parents")" \
+                || fail "$target cannot be promoted: $DEVELOP_BRANCH commit $commit, which it would add to $MAIN_BRANCH, $info."
+            fi
+            printf '%s\n' "$info" >> "$INCLUDED_FILE"
+          done
+          echo "To promote: ${#chain[@]} $DEVELOP_BRANCH pull request(s) after $boundary, the last $DEVELOP_BRANCH commit that $MAIN_BRANCH has:"
+          jq -r '"  #\(.number) \(.title)"' "$INCLUDED_FILE"
+
+          # 6. main may have nothing of its own: only merge commits of earlier promotions, which add no changes.
+          #    Compare "files" are the changes from the merge base to the second commit (git diff A...B), not a tree diff.
+          backward="$(read_api "repos/$repo/compare/$target...$main_sha")" || fail "Could not compare $target with $MAIN_BRANCH."
+          main_only_count="$(jq -r '.ahead_by' <<< "$backward")"
+          main_only_files="$(jq -r 'if .files == null then -1 else (.files | length) end' <<< "$backward")"
+          [[ "$main_only_count" =~ ^[0-9]+$ ]] || fail "GitHub did not report the commits that only $MAIN_BRANCH has."
+          [ "$main_only_files" -ge 0 ] || fail "GitHub did not report the files changed on $MAIN_BRANCH since it diverged from $target."
+          [ "$main_only_files" -eq 0 ] \
+            || fail "$MAIN_BRANCH contains changes that $target does not have ($(jq -r '[.files[].filename] | .[0:10] | join(", ")' <<< "$backward")). Merge $MAIN_BRANCH back into $DEVELOP_BRANCH through a pull request first, then promote a $DEVELOP_BRANCH merge commit that contains it."
+          merges=()
+          if [ "$main_only_count" -gt 0 ]; then
+            main_only="$(compare_commits "$target...$main_sha" "$main_only_count")" || fail "Could not list the $main_only_count commit(s) that only $MAIN_BRANCH has."
+            # Allowed on main only: merge commits whose merged-in parent is develop history ...
+            unexpected="$(jq -rs 'map(.sha) as $only | .[] | select((.parents | length) != 2 or (.parents[1] as $p | $only | any(.[]; . == $p))) | .sha' <<< "$main_only")"
+            [ -z "$unexpected" ] \
+              || fail "$MAIN_BRANCH has commits that are not merges of $DEVELOP_BRANCH history: $(tr '\n' ' ' <<< "$unexpected"). Merge $MAIN_BRANCH back into $DEVELOP_BRANCH through a pull request if they are intended."
+            # ... and each of them must be the merge commit of a merged promote/<parent> pull request opened by the App.
+            mapfile -t merges < <(jq -rs '.[] | "\(.sha) \(.parents[1])"' <<< "$main_only")
+            [ "${#merges[@]}" -eq "$main_only_count" ] || fail "Could not read the parents of all $main_only_count commit(s) that only $MAIN_BRANCH has."
+            for ((start = 0; start < ${#merges[@]}; start += 50)); do
+              end=$((start + 50 < ${#merges[@]} ? start + 50 : ${#merges[@]}))
+              # shellcheck disable=SC2016 # GraphQL variables, not shell variables.
+              query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {'
+              for ((i = start; i < end; i++)); do
+                read -r commit parent <<< "${merges[$i]}"
+                if ! is_sha "$commit" || ! is_sha "$parent"; then fail "Unexpected commit data from GitHub: '${merges[$i]}'."; fi
+                query+=" c$i: pullRequests(headRefName: \"promote/$parent\", baseRefName: \"$MAIN_BRANCH\", states: MERGED, first: 5) {"
+                query+=' totalCount nodes { headRefName headRefOid baseRefName mergeCommit { oid } headRepository { nameWithOwner } author { __typename ... on Bot { databaseId } } } }'
+              done
+              query+=' } }'
+              found="$(read_api graphql -f "query=$query" -f "owner=${repo%%/*}" -f "name=${repo#*/}")" \
+                || fail "Could not look up the pull requests behind the merge commits on $MAIN_BRANCH."
+              for ((i = start; i < end; i++)); do
+                read -r commit parent <<< "${merges[$i]}"
+                # A promote branch can be merged into main only once; more records than fit in one page are not expected.
+                jq -e --arg alias "c$i" --arg commit "$commit" --arg parent "$parent" --arg base "$MAIN_BRANCH" --arg repo "$repo" --argjson bot "$bot_id" \
+                  '.data.repository[$alias] | .totalCount <= 5 and ([.nodes[] | select(.mergeCommit.oid == $commit and .headRefOid == $parent
+                     and .headRefName == "promote/" + $parent and .baseRefName == $base and .headRepository.nameWithOwner == $repo
+                     and .author.__typename == "Bot" and .author.databaseId == $bot)] | length == 1)' <<< "$found" > /dev/null \
+                  || fail "$MAIN_BRANCH contains merge commit $commit, which is not the merge of a promotion pull request opened by $BOT_LOGIN. Merge $MAIN_BRANCH back into $DEVELOP_BRANCH through a pull request if it is intended."
+              done
+            done
+          fi
+          echo "$MAIN_BRANCH has no changes of its own (${#merges[@]} verified promotion merge commit(s) that $target does not have)."
+
+          # 7. The promotion must change files on main.
+          changed_files="$(jq -r 'if .files == null then -1 else (.files | length) end' <<< "$forward")"
+          [ "$changed_files" -ge 0 ] || fail "GitHub did not report the files changed between $MAIN_BRANCH and $target."
+          if [ "$changed_files" -eq 0 ]; then
+            echo "::notice::Nothing to promote: the $ahead commit(s) up to $target change no files compared with $MAIN_BRANCH."
+            summary "### Nothing to promote" "" "The $ahead commit(s) up to \`$target\` change no files compared with \`$MAIN_BRANCH\`."
+            printf '%s\n' "promote=false" "cleanup=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 8. The latest ci.yml push run for develop@target_sha passed, including All Tests from GitHub Actions.
+          runs="$(read_api "repos/$repo/actions/workflows/$CI_WORKFLOW/runs?event=push&branch=$DEVELOP_BRANCH&head_sha=$target&per_page=100" \
+            --paginate --jq '.workflow_runs[]')" || fail "Could not list $CI_WORKFLOW runs for $DEVELOP_BRANCH@$target."
+          run="$(jq -cs --arg sha "$target" --arg branch "$DEVELOP_BRANCH" --arg path ".github/workflows/$CI_WORKFLOW" \
+            '[.[] | select(.head_sha == $sha and .event == "push" and .head_branch == $branch and .path == $path)] | max_by(.id) // empty' \
+            <<< "$runs")"
+          [ -n "$run" ] || fail "No $CI_WORKFLOW push run exists for $DEVELOP_BRANCH@$target, so this commit was never validated by CI."
+          run_id="$(jq -r '.id' <<< "$run")"
+          run_url="$(jq -r '.html_url' <<< "$run")"
+          run_status="$(jq -r '.status' <<< "$run")"
+          run_conclusion="$(jq -r '.conclusion // "none"' <<< "$run")"
+          [ "$run_status" = completed ] || fail "CI for $DEVELOP_BRANCH@$target is still $run_status ($run_url). Start the promotion again after it has finished."
+          [ "$run_conclusion" = success ] || fail "CI for $DEVELOP_BRANCH@$target concluded '$run_conclusion' ($run_url). Only a fully green commit can be promoted."
+          jobs="$(read_api "repos/$repo/actions/runs/$run_id/jobs?filter=latest&per_page=100" --paginate --jq '.jobs[]')" \
+            || fail "Could not read the jobs of $run_url."
+          mapfile -t check_urls < <(jq -rs --arg name "$REQUIRED_CHECK" '.[] | select(.name == $name) | .check_run_url' <<< "$jobs")
+          [ "${#check_urls[@]}" -eq 1 ] || fail "Expected exactly one '$REQUIRED_CHECK' job in $run_url, found ${#check_urls[@]}."
+          check_id="${check_urls[0]##*/}"
+          [[ "$check_id" =~ ^[0-9]+$ ]] || fail "Unexpected check run URL '${check_urls[0]}'."
+          check="$(read_api "repos/$repo/check-runs/$check_id")" || fail "Could not read check run $check_id."
+          jq -e --arg sha "$target" --arg name "$REQUIRED_CHECK" --argjson app "$GITHUB_ACTIONS_APP_ID" \
+            '.name == $name and .head_sha == $sha and .status == "completed" and .conclusion == "success"
+             and .app.id == $app and .app.slug == "github-actions"' <<< "$check" > /dev/null \
+            || fail "The '$REQUIRED_CHECK' check of $run_url is not a successful GitHub Actions check run for $target."
+          echo "CI: $run_url passed, including '$REQUIRED_CHECK' (check run $check_id from GitHub Actions)."
+
+          # 9. One promotion at a time: no other promotion pull request may be open. An open pull request from this
+          #    promote branch must be the App's; the next steps close it and open a new one, which gets a CI run of its own.
+          pulls="$(open_pulls_into_main)" || fail "Could not list open pull requests into $MAIN_BRANCH."
+          others="$(other_promotions "$branch" <<< "$pulls")"
+          [ -z "$others" ] || fail "Another promotion pull request is already open: $others. Merge or close it before starting a new promotion; this run did not change it."
+          foreign="$(jq -rs --arg repo "$repo" --arg branch "$branch" --argjson bot "$bot_id" \
+            '[.[] | select(.head_repo == $repo and .head_ref == $branch and .user_id != $bot) | "#\(.number)"] | join(", ")' <<< "$pulls")"
+          [ -z "$foreign" ] || fail "Pull request $foreign from $branch was not opened by $BOT_LOGIN. This run did not change it; close it before promoting."
+          existing_prs="$(jq -rs --arg repo "$repo" --arg branch "$branch" \
+            '[.[] | select(.head_repo == $repo and .head_ref == $branch) | .number | tostring] | join(" ")' <<< "$pulls")"
+          unrelated="$(jq -rs --arg repo "$repo" '[.[] | select(.head_repo != $repo or (.head_ref | startswith("promote/") | not)) | "#\(.number)"] | join(", ")' <<< "$pulls")"
+          [ -z "$unrelated" ] || echo "::warning::Other pull requests target $MAIN_BRANCH ($unrelated). If $MAIN_BRANCH moves during this promotion, the promotion stops before merging."
+
+          # 10. Promote branches are immutable: an existing one must point to exactly target_sha.
+          rc=0
+          ref="$(read_api "repos/$repo/git/ref/heads/$branch")" || rc=$?
+          case "$rc" in
+            0)
+              jq -e --arg sha "$target" '.object.type == "commit" and .object.sha == $sha' <<< "$ref" > /dev/null \
+                || fail "$branch already exists but does not point to $target. Promote branches are immutable; investigate before promoting again."
+              branch_exists=true ;;
+            4) branch_exists=false ;;
+            *) fail "Could not check whether $branch exists." ;;
+          esac
+
+          # Later develop merges stay on develop; they are listed for information (the first 50 are looked up).
+          for commit in "${later[@]:0:50}"; do
+            info=""
+            if listed="$(read_api "repos/$repo/commits/$commit/pulls?per_page=100" --paginate --jq '.[] | {number, title, merge_commit_sha}')"; then
+              info="$(jq -cs --arg c "$commit" '[.[] | select(.merge_commit_sha == $c)]
+                | if length == 1 then .[0] | {sha: $c, number, title: (.title | gsub("[[:cntrl:]]"; " ") | .[0:120])} else empty end' <<< "$listed")"
+            fi
+            [ -n "$info" ] || info="$(jq -cn --arg c "$commit" '{sha: $c}')"
+            printf '%s\n' "$info" >> "$LATER_FILE"
+          done
+
+          {
+            echo "promote=true"
+            echo "cleanup=false"
+            echo "sha=$target"
+            echo "branch=$branch"
+            echo "branch_exists=$branch_exists"
+            echo "existing_prs=$existing_prs"
+            echo "main_only_count=$main_only_count"
+            echo "included_count=${#chain[@]}"
+            echo "later_count=${#later[@]}"
+            echo "ci_run_url=$run_url"
+          } >> "$GITHUB_OUTPUT"
+          summary "### Validation passed" "" "| | |" "|---|---|" \
+            "| Target | \`$target\` (#$target_number) |" \
+            "| $DEVELOP_BRANCH | \`$develop_sha\` |" \
+            "| $MAIN_BRANCH | \`$main_sha\` |" \
+            "| Last $DEVELOP_BRANCH commit already in $MAIN_BRANCH | \`$boundary\` |" \
+            "| To promote | ${#chain[@]} pull request(s), $ahead commit(s), $changed_files file(s) |" \
+            "| Later $DEVELOP_BRANCH merges (not promoted) | ${#later[@]} |" \
+            "| CI of the target on $DEVELOP_BRANCH | $run_url |" ""
+
+      - name: Create the App installation token
+        id: app-token
+        # Pinned to the commit of release v3.5.0 (the v3 tag pointed to the same commit): this step receives the private key.
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PROMOTION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTION_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Verify the App and the repository settings
+        id: settings
+        env:
+          READ_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.validate.outputs.bot_id }}
+          WRITES_PLANNED: ${{ steps.validate.outputs.promote == 'true' || steps.validate.outputs.cleanup == 'true' }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          repo="$GITHUB_REPOSITORY"
+          [ -n "$APP_SLUG" ] || fail "The token step did not report the App slug."
+          [ "$BOT_LOGIN" = "${APP_SLUG}[bot]" ] || fail "PROMOTION_BOT_LOGIN is '$BOT_LOGIN', but the App token belongs to '${APP_SLUG}[bot]'."
+          user="$(bot_api "users/$(uri "$BOT_LOGIN")")" || fail "Could not look up $BOT_LOGIN."
+          jq -e --arg login "$BOT_LOGIN" --arg id "$BOT_ID" '.login == $login and .type == "Bot" and (.id | tostring) == $id' <<< "$user" > /dev/null \
+            || fail "$BOT_LOGIN is not the GitHub App bot account that the validation step identified."
+          installed="$(bot_api "installation/repositories?per_page=100" --paginate --jq '.repositories[].full_name')" \
+            || fail "The App token cannot list its installation's repositories."
+          grep -qxF "$repo" <<< "$installed" || fail "The App installation does not include $repo."
+          echo "App: $BOT_LOGIN is installed on $repo; its token is limited to contents: write and pull-requests: write."
+          summary "### GitHub App" "" "$BOT_LOGIN is installed on $repo; the token is limited to contents: write and pull-requests: write." ""
+
+          # Rules that a real promotion depends on. Who may bypass a ruleset is visible to administrators only.
+          problems=()
+          notes=()
+          mapfile -t found < <(main_rule_problems)
+          for problem in "${found[@]}"; do problems+=("$MAIN_BRANCH: $problem"); done
+          rc=0
+          rules="$(read_api "repos/$repo/rules/branches/$MAIN_BRANCH?per_page=100" --paginate --jq '.[] | "\(.type) (ruleset \(.ruleset_id))"')" || rc=$?
+          [ "$rc" -ne 0 ] || echo "Rules of $MAIN_BRANCH: $(tr '\n' ',' <<< "$rules" | sed 's/,$//; s/,/, /g')"
+          rc=0
+          promote_rules="$(read_api "repos/$repo/rules/branches/promote/$TARGET_SHA?per_page=100" --paginate --jq '.[].type')" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            problems+=("promote/*: the rules that apply to promote branches could not be read")
+          else
+            for rule in creation update non_fast_forward; do
+              grep -qx "$rule" <<< "$promote_rules" \
+                || problems+=("promote/*: no '$rule' rule, so promote branches are not App-created and immutable")
+            done
+            if grep -qx deletion <<< "$promote_rules"; then
+              echo "Deleting promote branches is restricted by a rule: after a verified merge the App deletes the branch only if it may bypass that rule; otherwise the branch is kept with a warning."
+            fi
+          fi
+          rc=0
+          develop_rules="$(read_api "repos/$repo/rules/branches/$DEVELOP_BRANCH?per_page=100" --paginate --jq '.[]')" || rc=$?
+          if [ "$rc" -ne 0 ] || ! jq -es 'any(.[]; .type == "pull_request" and .parameters.allowed_merge_methods == ["merge"])' <<< "$develop_rules" > /dev/null; then
+            notes+=("$DEVELOP_BRANCH does not allow merge commits only: squashed or rebased pull requests cannot be promoted and block every later target.")
+          fi
+          for note in "${notes[@]}"; do echo "::warning::$note"; done
+          summary "### Repository settings" ""
+          if [ "${#problems[@]}" -eq 0 ]; then
+            echo "The repository settings that a promotion depends on are in place."
+            summary "The rules that a promotion depends on are in place."
+            echo "settings_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "settings_ok=false" >> "$GITHUB_OUTPUT"
+            summary "${problems[@]/#/- }"
+            [ "$DRY_RUN" = true ] || [ "$WRITES_PLANNED" != true ] \
+              || fail "The repository is not protected as a promotion requires, so nothing was changed: $(printf '%s; ' "${problems[@]}")"
+            for problem in "${problems[@]}"; do echo "::warning::A real promotion would stop: $problem"; done
+          fi
+          [ "${#notes[@]}" -eq 0 ] || summary "" "${notes[@]/#/- }"
+          summary ""
+
+      - name: Report the plan
+        env:
+          PROMOTE: ${{ steps.validate.outputs.promote }}
+          CLEANUP: ${{ steps.validate.outputs.cleanup }}
+          CLEANUP_PR: ${{ steps.validate.outputs.cleanup_pr }}
+          TARGET_PR: ${{ steps.validate.outputs.target_pr }}
+          MAIN_SHA: ${{ steps.validate.outputs.main_sha }}
+          DEVELOP_SHA: ${{ steps.validate.outputs.develop_sha }}
+          BRANCH: ${{ steps.validate.outputs.branch }}
+          BRANCH_EXISTS: ${{ steps.validate.outputs.branch_exists }}
+          EXISTING_PRS: ${{ steps.validate.outputs.existing_prs }}
+          LATER_COUNT: ${{ steps.validate.outputs.later_count }}
+          SETTINGS_OK: ${{ steps.settings.outputs.settings_ok }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          if [ "$DRY_RUN" = true ]; then verb=Would; else verb=Will; fi
+          included=()
+          later=()
+          if [ "$PROMOTE" = true ]; then
+            mapfile -t included < <(jq -r '"#\(.number) \(.title) (by \(.author))"' "$INCLUDED_FILE")
+            mapfile -t later < <(jq -r 'if .number then "#\(.number) \(.title)" else "commit \(.sha)" end' "$LATER_FILE")
+            [ "${#later[@]}" -ge "$LATER_COUNT" ] || later+=("... and $((LATER_COUNT - ${#later[@]})) more")
+            if [ "$BRANCH_EXISTS" = true ]; then branch_plan="reuse $BRANCH, which already points to $TARGET_SHA"; else branch_plan="create $BRANCH at $TARGET_SHA"; fi
+            pr_plan="open a pull request from $BRANCH into $MAIN_BRANCH"
+            [ -z "$EXISTING_PRS" ] || pr_plan="close #${EXISTING_PRS// /, #} (opened by an earlier promotion run, so its CI may have tested another $MAIN_BRANCH) and $pr_plan"
+            plan=(
+              "$verb promote ${#included[@]} $DEVELOP_BRANCH pull request(s), up to and including #$TARGET_PR ($TARGET_SHA), into $MAIN_BRANCH ($MAIN_SHA)."
+              "$verb leave $LATER_COUNT later $DEVELOP_BRANCH merge(s) on $DEVELOP_BRANCH."
+              "$verb $branch_plan."
+              "$verb $pr_plan."
+              "$verb wait for that pull request's own $CI_WORKFLOW run and continue only if '$REQUIRED_CHECK' succeeds in it (skipped or neutral do not count)."
+              "$verb then check that $MAIN_BRANCH has not moved, that $TARGET_SHA is still on the first-parent history of $DEVELOP_BRANCH (later $DEVELOP_BRANCH merges do not stop the promotion) and that GitHub's test merge has exactly the files of $TARGET_SHA."
+              "$verb merge it as $BOT_LOGIN through the REST API with a merge commit, pinned to $TARGET_SHA, verify the merge and delete $BRANCH."
+            )
+          elif [ "$CLEANUP" = true ]; then
+            plan=("$verb verify that #$CLEANUP_PR merged $TARGET_SHA into $MAIN_BRANCH after its CI passed, and delete promote/$TARGET_SHA, which that promotion left.")
+          else
+            plan=("Nothing to do: no branch, pull request or merge is needed.")
+          fi
+          if [ "$SETTINGS_OK" != true ] && { [ "$PROMOTE" = true ] || [ "$CLEANUP" = true ]; }; then
+            plan+=("A real run would stop before changing anything: the repository is not protected as a promotion requires (see the warnings above).")
+          fi
+          printf '%s\n' "${plan[@]}"
+          summary "### Plan" "" "${plan[@]/#/- }" ""
+          if [ "$PROMOTE" = true ]; then
+            printf '%s\n' "Included (oldest first):" "${included[@]/#/  }"
+            summary "Included pull requests (oldest first):" "" "${included[@]/#/- }" ""
+            if [ "${#later[@]}" -gt 0 ]; then
+              printf '%s\n' "Later $DEVELOP_BRANCH merges, not included:" "${later[@]/#/  }"
+              summary "Later $DEVELOP_BRANCH merges, not included:" "" "${later[@]/#/- }" ""
+            fi
+          fi
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice::Dry run: validation passed. Nothing was created, merged or deleted."
+            summary "**Dry run:** nothing was created, merged or deleted."
+          fi
+
+      - name: Create or verify the promote branch
+        if: inputs.dry_run == false && steps.validate.outputs.promote == 'true'
+        env:
+          READ_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app-token.outputs.token }}
+          SHA: ${{ steps.validate.outputs.sha }}
+          MAIN_SHA: ${{ steps.validate.outputs.main_sha }}
+          DEVELOP_SHA: ${{ steps.validate.outputs.develop_sha }}
+          SETTINGS_OK: ${{ steps.settings.outputs.settings_ok }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          require_real_run
+          branch="promote/$SHA"
+          recheck_branches
+          rc=0
+          ref="$(read_api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch")" || rc=$?
+          if [ "$rc" -eq 4 ]; then
+            # Rulesets: only the App may create promote branches, and nobody may update them.
+            rc=0
+            ref="$(bot_api "repos/$GITHUB_REPOSITORY/git/refs" --method POST -f "ref=refs/heads/$branch" -f "sha=$SHA")" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "Created $branch."
+            elif [ "$rc" -eq 22 ]; then
+              # Created concurrently, or refused: decide from the branch's current state.
+              echo "Creating $branch returned HTTP 422:"
+              sed 's/^/  /' "$API_ERR"
+              rc=0
+              ref="$(read_api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch")" || rc=$?
+            fi
+          fi
+          [ "$rc" -eq 0 ] || fail "Could not create or read $branch."
+          jq -e --arg sha "$SHA" '.object.type == "commit" and .object.sha == $sha' <<< "$ref" > /dev/null \
+            || fail "$branch does not point to $SHA; it was not changed."
+          echo "$branch points to $SHA."
+          summary "Branch \`$branch\` points to \`$SHA\`."
+
+      - name: Open the pull request
+        id: pr
+        if: inputs.dry_run == false && steps.validate.outputs.promote == 'true'
+        env:
+          READ_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOT_ID: ${{ steps.validate.outputs.bot_id }}
+          SHA: ${{ steps.validate.outputs.sha }}
+          MAIN_SHA: ${{ steps.validate.outputs.main_sha }}
+          DEVELOP_SHA: ${{ steps.validate.outputs.develop_sha }}
+          TARGET_PR: ${{ steps.validate.outputs.target_pr }}
+          LATER_COUNT: ${{ steps.validate.outputs.later_count }}
+          CI_RUN_URL: ${{ steps.validate.outputs.ci_run_url }}
+          SETTINGS_OK: ${{ steps.settings.outputs.settings_ok }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          require_real_run
+          [[ "$BOT_ID" =~ ^[0-9]+$ && "$TARGET_PR" =~ ^[0-9]+$ ]] || fail "Internal error: missing bot or pull request details."
+          repo="$GITHUB_REPOSITORY"
+          branch="promote/$SHA"
+          recheck_branches
+
+          pulls="$(open_pulls_into_main)" || fail "Could not list open pull requests into $MAIN_BRANCH."
+          others="$(other_promotions "$branch" <<< "$pulls")"
+          [ -z "$others" ] || fail "Another promotion pull request is open: $others. It was not changed."
+          mapfile -t open_here < <(jq -r --arg repo "$repo" --arg branch "$branch" 'select(.head_repo == $repo and .head_ref == $branch) | "\(.number) \(.user_id)"' <<< "$pulls")
+          for entry in "${open_here[@]}"; do
+            read -r number user_id <<< "$entry"
+            [ "$user_id" = "$BOT_ID" ] || fail "Pull request #$number from $branch was not opened by $BOT_LOGIN; it was not changed."
+          done
+          # A pull request left open by an earlier promotion run may have been tested against another main. It is closed,
+          # and a new pull request gets a CI run of its own.
+          for entry in "${open_here[@]}"; do
+            read -r number _ <<< "$entry"
+            bot_api "repos/$repo/pulls/$number" --method PATCH -f state=closed > /dev/null \
+              || fail "Could not close #$number, which an earlier promotion run opened; nothing was merged."
+            echo "Closed #$number, which an earlier promotion run opened."
+            summary "Closed #$number, which an earlier promotion run opened."
+          done
+
+          # The newest CI run of $SHA before the pull request exists: only later runs can be this pull request's.
+          baseline="$(ci_runs "$SHA" | jq -rs 'map(.id) | max // 0')" || fail "Could not list the $CI_WORKFLOW runs of $SHA."
+          included="$(jq -r '"- #\(.number) \(.title)"' "$INCLUDED_FILE")"
+          later="$(jq -r 'if .number then "- #\(.number) \(.title)" else "- \(.sha)" end' "$LATER_FILE")"
+          [ "$LATER_COUNT" -gt 0 ] || later="- none"
+          [ "$(wc -l < "$LATER_FILE")" -ge "$LATER_COUNT" ] || later+=$'\n'"- ... and more"
+          body="$(printf '%s\n' \
+            "Promotion of \`$DEVELOP_BRANCH\` into \`$MAIN_BRANCH\` up to and including #$TARGET_PR (\`$SHA\`)." \
+            "" \
+            "**Included $DEVELOP_BRANCH pull requests (oldest first)**" \
+            "$included" \
+            "" \
+            "**Later $DEVELOP_BRANCH merges, not included**" \
+            "$later" \
+            "" \
+            "- $DEVELOP_BRANCH at validation: \`$DEVELOP_SHA\`" \
+            "- $MAIN_BRANCH at validation: \`$MAIN_SHA\`" \
+            "- CI of \`$SHA\` on $DEVELOP_BRANCH: $CI_RUN_URL" \
+            "- Promotion run: $GITHUB_SERVER_URL/$repo/actions/runs/$GITHUB_RUN_ID (started by $GITHUB_ACTOR)" \
+            "" \
+            "The promotion run merges this pull request with a merge commit after **$REQUIRED_CHECK** succeeds in this pull request's own CI run, and then deletes the branch. The branch is immutable.")"
+          rc=0
+          created="$(bot_api "repos/$repo/pulls" --method POST \
+            -f "title=Promote develop to main up to #$TARGET_PR (${SHA:0:7})" -f "head=$branch" -f "base=$MAIN_BRANCH" -f "body=$body")" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # A pull request that this run did not open is never used: its CI run cannot be attributed to this promotion.
+            fail "Could not open a pull request from $branch: $(tr '\n' ' ' < "$API_ERR" | cut -c1-300). Nothing was merged; start the promotion again."
+          fi
+          number="$(jq -r '.number' <<< "$created")"
+          [[ "$number" =~ ^[0-9]+$ ]] || fail "Unexpected pull request number '$number'."
+          pr="$(read_api "repos/$repo/pulls/$number")" || fail "Could not read pull request #$number."
+          jq -e --arg sha "$SHA" --arg branch "$branch" --arg repo "$repo" --arg base "$MAIN_BRANCH" --arg bot "$BOT_LOGIN" --argjson botid "$BOT_ID" \
+            '.state == "open" and (.draft | not) and .head.sha == $sha and .head.ref == $branch and .head.repo.full_name == $repo
+             and .base.ref == $base and .base.repo.full_name == $repo and .user.login == $bot and .user.id == $botid' <<< "$pr" > /dev/null \
+            || fail "Pull request #$number is not an open promotion of $SHA by $BOT_LOGIN into $MAIN_BRANCH; nothing was merged."
+          printf '%s\n' "number=$number" "baseline_run_id=$baseline" >> "$GITHUB_OUTPUT"
+          echo "Opened pull request #$number."
+          summary "Pull request: $(jq -r '.html_url' <<< "$pr")"
+
+      - name: Wait for the pull request's CI and merge it
+        id: merge
+        if: inputs.dry_run == false && steps.validate.outputs.promote == 'true'
+        timeout-minutes: 30
+        env:
+          READ_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOT_ID: ${{ steps.validate.outputs.bot_id }}
+          SHA: ${{ steps.validate.outputs.sha }}
+          MAIN_SHA: ${{ steps.validate.outputs.main_sha }}
+          DEVELOP_SHA: ${{ steps.validate.outputs.develop_sha }}
+          MAIN_ONLY_COUNT: ${{ steps.validate.outputs.main_only_count }}
+          SETTINGS_OK: ${{ steps.settings.outputs.settings_ok }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          BASELINE_RUN_ID: ${{ steps.pr.outputs.baseline_run_id }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          require_real_run
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ && "$BOT_ID" =~ ^[0-9]+$ && "$BASELINE_RUN_ID" =~ ^[0-9]+$ && "$MAIN_ONLY_COUNT" =~ ^[0-9]+$ ]] \
+            || fail "Internal error: missing pull request details."
+          repo="$GITHUB_REPOSITORY"
+          branch="promote/$SHA"
+          # On cancellation the runner sends SIGINT: stop at once. Waits use pause, which the trap interrupts. Nothing is
+          # left armed: the pull request is merged only by the request below.
+          trap 'exit 130' INT
+          sha_tree="$(read_api "repos/$repo/git/commits/$SHA" --jq '.tree.sha')" || fail "Could not read commit $SHA."
+          is_sha "$sha_tree" || fail "Unexpected tree '$sha_tree' for $SHA."
+
+          # The pull request is still this promotion: open, unchanged and opened by the App.
+          pr_is_promotion() {
+            jq -e --arg sha "$SHA" --arg branch "$branch" --arg repo "$repo" --arg base "$MAIN_BRANCH" --arg bot "$BOT_LOGIN" --argjson botid "$BOT_ID" \
+              '.state == "open" and (.draft | not) and .head.sha == $sha and .head.ref == $branch and .head.repo.full_name == $repo
+               and .base.ref == $base and .base.repo.full_name == $repo and .user.login == $bot and .user.id == $botid' <<< "$pr" > /dev/null
+          }
+
+          # Prints this promotion's CI run from the ci.yml runs on stdin: the newest pull_request run for the promote branch
+          # that the App started by opening the pull request, created after $BASELINE_RUN_ID. The run's pull_requests field
+          # cannot identify the pull request: it lists the open pull requests with the same head.
+          own_run() {
+            jq -cs --arg repo "$repo" --arg branch "$branch" --arg sha "$SHA" --arg path ".github/workflows/$CI_WORKFLOW" \
+              --argjson bot "$BOT_ID" --argjson min "$BASELINE_RUN_ID" \
+              '[.[] | select(.event == "pull_request" and .path == $path and .head_branch == $branch and .head_sha == $sha
+                  and .head_repository.full_name == $repo and .actor.id == $bot and .id > $min)] | max_by(.id) // empty'
+          }
+
+          # Checks the merged pull request and reports the promotion; $1 is the merge commit that the merge request
+          # reported, if any. GitHub may still be updating the pull request right after the merge, so this looks three times.
+          verify_merge() {
+            local reported="$1" attempt merge_sha by commit cmp runs checks own check problems=()
+            for attempt in 1 2 3; do
+              problems=()
+              merge_sha=""
+              by="unknown"
+              own=""
+              if pr="$(read_api "repos/$repo/pulls/$PR_NUMBER")"; then
+                merge_sha="$(jq -r '.merge_commit_sha // ""' <<< "$pr")"
+                by="$(jq -r '.merged_by.login // "unknown"' <<< "$pr")"
+                jq -e --arg bot "$BOT_LOGIN" --argjson botid "$BOT_ID" '.merged == true and .merged_by.login == $bot and .merged_by.id == $botid' <<< "$pr" > /dev/null \
+                  || problems+=("GitHub does not report it as merged by $BOT_LOGIN")
+                [ -z "$reported" ] || [ "$merge_sha" = "$reported" ] || problems+=("its merge commit is ${merge_sha:-unknown}, not $reported as the merge request reported")
+              else
+                problems+=("it could not be read")
+              fi
+              if is_sha "$merge_sha" && commit="$(read_api "repos/$repo/git/commits/$merge_sha")"; then
+                jq -e --arg main "$MAIN_SHA" --arg sha "$SHA" '[.parents[].sha] == [$main, $sha]' <<< "$commit" > /dev/null \
+                  || problems+=("its merge commit $merge_sha has the parents $(jq -r '[.parents[].sha] | join(" and ")' <<< "$commit"), not $MAIN_SHA and $SHA")
+                [ "$(jq -r '.tree.sha' <<< "$commit")" = "$sha_tree" ] || problems+=("its merge commit does not have exactly the files of $SHA")
+                if cmp="$(read_api "repos/$repo/compare/$SHA...$merge_sha")"; then
+                  # Exactly the merge commit and the earlier promotion merges that main had: nothing from later develop merges.
+                  jq -e --argjson n "$MAIN_ONLY_COUNT" '.behind_by == 0 and .ahead_by == $n + 1' <<< "$cmp" > /dev/null \
+                    || problems+=("its merge commit adds other commits to $SHA than the validated ones")
+                else
+                  problems+=("its merge commit could not be compared with $SHA")
+                fi
+              else
+                problems+=("its merge commit could not be read")
+              fi
+              if runs="$(ci_runs "$SHA")" && checks="$(list_checks "$SHA")"; then
+                own="$(own_run <<< "$runs")"
+                check='{}'
+                [ -z "$own" ] || check="$(suite_check "$(jq -r '.check_suite_id' <<< "$own")" "$SHA" <<< "$checks")"
+                jq -e '.status == "completed" and .conclusion == "success"' <<< "$check" > /dev/null \
+                  || problems+=("'$REQUIRED_CHECK' of its own CI run is not successful")
+                if [ -z "$own" ] || ! jq -e '.status == "completed" and .conclusion == "success"' <<< "$own" > /dev/null; then
+                  problems+=("its own CI run did not succeed")
+                fi
+              else
+                problems+=("its CI runs could not be read")
+              fi
+              [ "${#problems[@]}" -gt 0 ] || break
+              [ "$attempt" -eq 3 ] || pause 10
+            done
+            if [ "${#problems[@]}" -gt 0 ]; then
+              fail "#$PR_NUMBER was merged (merge commit ${merge_sha:-unknown}, by $by), but $(printf '%s; ' "${problems[@]}")so it is not the verified promotion. Check $MAIN_BRANCH now; $branch was kept."
+            fi
+            printf '%s\n' "merged=true" "merge_sha=$merge_sha" >> "$GITHUB_OUTPUT"
+            echo "::notice::#$PR_NUMBER was merged into $MAIN_BRANCH as $merge_sha by $BOT_LOGIN: the merge of $MAIN_SHA and $SHA, after '$REQUIRED_CHECK' succeeded in $(jq -r '.html_url' <<< "$own")."
+            summary "### Promoted" "" "#$PR_NUMBER was merged into \`$MAIN_BRANCH\` as \`$merge_sha\` (the merge of \`$MAIN_SHA\` and \`$SHA\`) after '$REQUIRED_CHECK' succeeded in $(jq -r '.html_url' <<< "$own")."
+            exit 0
+          }
+
+          max_polls=100
+          polls_without_run=0
+          missing_polls=0
+          settle_polls=0
+          for poll in $(seq 1 "$max_polls"); do
+            pr="$(read_api "repos/$repo/pulls/$PR_NUMBER")" || fail "Could not read pull request #$PR_NUMBER."
+            if [ "$(jq -r '.merged' <<< "$pr")" = true ]; then
+              fail "#$PR_NUMBER was merged by $(jq -r '.merged_by.login // "unknown"' <<< "$pr") before this promotion requested the merge. Check $MAIN_BRANCH now; start the promotion again to verify that merge and delete the branch."
+            fi
+            pr_is_promotion || fail "Pull request #$PR_NUMBER is no longer an open promotion of $SHA into $MAIN_BRANCH by $BOT_LOGIN; nothing was merged."
+            [ $((poll % 4)) -ne 1 ] || recheck_branches
+
+            runs="$(ci_runs "$SHA")" || fail "Could not list the $CI_WORKFLOW runs of $SHA."
+            own="$(own_run <<< "$runs")"
+            if [ -z "$own" ]; then
+              polls_without_run=$((polls_without_run + 1))
+              [ "$polls_without_run" -lt 12 ] || fail "No $CI_WORKFLOW run started for #$PR_NUMBER within about three minutes; nothing was merged. Start the promotion again."
+              echo "Waiting for the CI run of #$PR_NUMBER to start (check $poll of $max_polls)."
+              pause 15
+              continue
+            fi
+            own_id="$(jq -r '.id' <<< "$own")"
+            own_url="$(jq -r '.html_url' <<< "$own")"
+            own_status="$(jq -r '.status' <<< "$own")"
+            own_conclusion="$(jq -r '.conclusion // ""' <<< "$own")"
+            own_suite="$(jq -r '.check_suite_id // 0' <<< "$own")"
+            [[ "$own_suite" =~ ^[1-9][0-9]*$ ]] || fail "GitHub did not report the check suite of $own_url."
+            # Required checks are evaluated on the newest check suite, so this promotion's run must be the newest ci.yml
+            # run of $SHA. A newer one may come from another pull request with the same head commit or from a re-run.
+            latest_id="$(jq -rs 'map(.id) | max // 0' <<< "$runs")"
+            [ "$latest_id" = "$own_id" ] || fail "A newer $CI_WORKFLOW run ($latest_id) than $own_url exists for $SHA; nothing was merged. Start the promotion again."
+            if [ "$own_status" = action_required ] || [ "$own_conclusion" = action_required ]; then
+              fail "$own_url is waiting for approval; nothing was merged."
+            fi
+            checks="$(list_checks "$SHA")" || fail "Could not list the '$REQUIRED_CHECK' check runs of $SHA."
+            newer_suite="$(jq -rs --argjson suite "$own_suite" '[.[].check_suite.id | select(. > $suite)] | max // ""' <<< "$checks")"
+            [ -z "$newer_suite" ] || fail "'$REQUIRED_CHECK' of $SHA was also reported by check suite $newer_suite, which is newer than $own_url; nothing was merged. Start the promotion again."
+            check="$(suite_check "$own_suite" "$SHA" <<< "$checks")"
+            check_status="$(jq -r '.status // "not started"' <<< "$check")"
+            check_conclusion="$(jq -r '.conclusion // ""' <<< "$check")"
+            # GitHub accepts success, skipped and neutral for a required check. A promotion requires that every test ran and
+            # passed, so only 'success' counts here, and any other completed result stops the promotion.
+            if [ "$check_status" != completed ]; then
+              if [ "$own_status" = completed ]; then
+                # A check can show up in the API shortly after its run; allow a few checks before treating it as missing.
+                missing_polls=$((missing_polls + 1))
+                [ "$missing_polls" -lt 3 ] || fail "$own_url finished ('$own_conclusion') without reporting '$REQUIRED_CHECK', so nothing was merged."
+              fi
+              echo "Waiting for $own_url (CI: $own_status, '$REQUIRED_CHECK': $check_status; check $poll of $max_polls)."
+              pause 15
+              continue
+            fi
+            case "$check_conclusion" in
+              success) ;;
+              skipped | neutral)
+                fail "'$REQUIRED_CHECK' concluded '$check_conclusion' in $own_url. GitHub counts that as passing, but then not every test ran, so nothing was merged." ;;
+              *)
+                fail "'$REQUIRED_CHECK' concluded '$check_conclusion' in $own_url, so nothing was merged. Fix $DEVELOP_BRANCH and promote again, or start the promotion again if the failure was transient (it opens a new pull request with a new CI run)." ;;
+            esac
+            # The whole run must succeed too, also if a job is added that 'All Tests' does not depend on.
+            if [ "$own_status" != completed ]; then
+              echo "'$REQUIRED_CHECK' succeeded; waiting for $own_url to complete (check $poll of $max_polls)."
+              pause 15
+              continue
+            fi
+            [ "$own_conclusion" = success ] || fail "$own_url concluded '$own_conclusion' although '$REQUIRED_CHECK' succeeded, so nothing was merged."
+
+            # The pull request's own run passed. GitHub may need a moment to compute the merge; its test merge commit must
+            # be exactly the merge of the validated main and the target, with the target's files (main has nothing of its own).
+            mergeable="$(jq -r '.mergeable | tostring' <<< "$pr")"
+            state="$(jq -r '.mergeable_state // "unknown"' <<< "$pr")"
+            case "$state" in
+              dirty) fail "#$PR_NUMBER has merge conflicts with $MAIN_BRANCH; nothing was merged." ;;
+              behind | draft) fail "#$PR_NUMBER cannot be merged as a promotion (merge state: $state); nothing was merged." ;;
+            esac
+            [ "$mergeable" != false ] || fail "GitHub reports that #$PR_NUMBER cannot be merged (merge state: $state); nothing was merged."
+            ready=false
+            if [ "$mergeable" = true ] && [ "$state" != unknown ]; then
+              test_merge="$(jq -r '.merge_commit_sha // ""' <<< "$pr")"
+              candidate='{}'
+              if is_sha "$test_merge"; then
+                candidate="$(read_api "repos/$repo/git/commits/$test_merge")" || fail "Could not read the test merge commit of #$PR_NUMBER."
+              fi
+              if jq -e --arg main "$MAIN_SHA" --arg sha "$SHA" '[.parents[]?.sha] == [$main, $sha]' <<< "$candidate" > /dev/null; then
+                [ "$(jq -r '.tree.sha' <<< "$candidate")" = "$sha_tree" ] \
+                  || fail "Merging #$PR_NUMBER would not produce exactly the files of $SHA, so $MAIN_BRANCH has changes of its own; nothing was merged."
+                ready=true
+              fi
+            fi
+            if [ "$ready" != true ]; then
+              settle_polls=$((settle_polls + 1))
+              [ "$settle_polls" -lt 8 ] || fail "GitHub did not report a mergeable test merge of $MAIN_SHA and $SHA for #$PR_NUMBER within two minutes (mergeable: $mergeable, merge state: $state); nothing was merged."
+              echo "'$REQUIRED_CHECK' succeeded in $own_url; waiting for GitHub to compute the merge of #$PR_NUMBER (mergeable: $mergeable, merge state: $state)."
+              pause 15
+              continue
+            fi
+
+            # Last checks right before the merge.
+            pulls="$(open_pulls_into_main)" || fail "Could not list open pull requests into $MAIN_BRANCH."
+            others="$(other_promotions "$branch" <<< "$pulls")"
+            [ -z "$others" ] || fail "Another promotion pull request was opened: $others. Nothing was merged."
+            mapfile -t rule_problems < <(main_rule_problems)
+            [ "${#rule_problems[@]}" -eq 0 ] || fail "$MAIN_BRANCH is no longer protected as a promotion requires ($(printf '%s; ' "${rule_problems[@]}")); nothing was merged."
+            recheck_branches
+
+            # The merge: a merge commit, only if the pull request's head is still exactly the target. This request goes
+            # through main's rulesets like any other merge; nothing is bypassed except the update restriction for the App.
+            rc=0
+            result="$(bot_api "repos/$repo/pulls/$PR_NUMBER/merge" --method PUT -f merge_method=merge -f "sha=$SHA")" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              reason="$(tr '\n' ' ' < "$API_ERR" | cut -c1-400)"
+              if pr="$(read_api "repos/$repo/pulls/$PR_NUMBER")" && [ "$(jq -r '.merged' <<< "$pr")" = true ]; then
+                echo "The merge request returned an error, but #$PR_NUMBER is merged; verifying the merge."
+                verify_merge ""
+              fi
+              hint=""
+              if grep -qi workflow <<< "$reason"; then hint=" GitHub may require the App's Workflows permission to merge changes to workflow files."; fi
+              fail "GitHub refused to merge #$PR_NUMBER: $reason$hint Nothing was merged."
+            fi
+            jq -e '.merged == true' <<< "$result" > /dev/null \
+              || fail "GitHub answered the merge request for #$PR_NUMBER without confirming the merge ($(jq -c . <<< "$result" | cut -c1-300)). Check #$PR_NUMBER and $MAIN_BRANCH."
+            reported="$(jq -r '.sha // ""' <<< "$result")"
+            is_sha "$reported" || reported=""
+            verify_merge "$reported"
+          done
+          fail "#$PR_NUMBER was not ready to merge within the time this step waits; nothing was merged. Start the promotion again."
+
+      - name: Delete the promote branch
+        if: inputs.dry_run == false && (steps.merge.outputs.merged == 'true' || steps.validate.outputs.cleanup == 'true')
+        timeout-minutes: 5
+        env:
+          READ_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app-token.outputs.token }}
+          BOT_ID: ${{ steps.validate.outputs.bot_id }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+          MERGED_PR: ${{ steps.pr.outputs.number }}
+          MERGED_SHA: ${{ steps.merge.outputs.merge_sha }}
+          CLEANUP_PR: ${{ steps.validate.outputs.cleanup_pr }}
+          CLEANUP_MERGE_SHA: ${{ steps.validate.outputs.cleanup_merge_sha }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/promote-lib.sh"
+          [ "$DRY_RUN" = false ] || fail "Internal error: a write step was reached in a dry run."
+          repo="$GITHUB_REPOSITORY"
+          sha="$TARGET_SHA"
+          branch="promote/$sha"
+          [[ "$branch" =~ ^promote/[0-9a-f]{40}$ && "$BOT_ID" =~ ^[0-9]+$ ]] || fail "Internal error: unexpected promote branch or bot ID."
+
+          # A branch that cannot be deleted does not undo the promotion: it is kept and can be deleted later.
+          keep() {
+            echo "::warning::$branch was kept: $*"
+            summary "**\`$branch\` was kept:** $*"
+            exit 0
+          }
+
+          if [ "$MERGED" = true ]; then
+            number="$MERGED_PR"
+            merge_sha="$MERGED_SHA"
+          else
+            number="$CLEANUP_PR"
+            merge_sha="$CLEANUP_MERGE_SHA"
+          fi
+          if [[ ! "$number" =~ ^[0-9]+$ ]] || ! is_sha "$merge_sha"; then keep "the promotion details are missing."; fi
+
+          # Delete only the branch of a verified promotion: #number, opened by the App, merged exactly this branch at this
+          # commit into main with a merge commit that main contains, after its own CI run passed.
+          pr="$(read_api "repos/$repo/pulls/$number")" || keep "pull request #$number could not be read."
+          jq -e --arg sha "$sha" --arg branch "$branch" --arg repo "$repo" --arg base "$MAIN_BRANCH" --arg merge "$merge_sha" --argjson bot "$BOT_ID" \
+            '.merged == true and .merged_at != null and .merge_commit_sha == $merge and .head.ref == $branch and .head.sha == $sha
+             and .head.repo.full_name == $repo and .base.ref == $base and .base.repo.full_name == $repo and .user.id == $bot' <<< "$pr" > /dev/null \
+            || keep "#$number is not the merged promotion of $sha by $BOT_LOGIN."
+          tree="$(read_api "repos/$repo/git/commits/$sha" --jq '.tree.sha')" || keep "commit $sha could not be read."
+          commit="$(read_api "repos/$repo/git/commits/$merge_sha")" || keep "merge commit $merge_sha could not be read."
+          jq -e --arg sha "$sha" --arg tree "$tree" '(.parents | length) == 2 and .parents[1].sha == $sha and .tree.sha == $tree' <<< "$commit" > /dev/null \
+            || keep "$merge_sha is not a merge of $sha with exactly its files."
+          cmp="$(read_api "repos/$repo/compare/$merge_sha...$MAIN_BRANCH")" || keep "$merge_sha could not be compared with $MAIN_BRANCH."
+          jq -e '.status == "identical" or .status == "ahead"' <<< "$cmp" > /dev/null || keep "$MAIN_BRANCH does not contain $merge_sha."
+          runs="$(ci_runs "$sha")" || keep "the $CI_WORKFLOW runs of $sha could not be read."
+          checks="$(list_checks "$sha")" || keep "the '$REQUIRED_CHECK' check runs of $sha could not be read."
+          run="$(jq -cs --arg branch "$branch" --arg sha "$sha" --arg repo "$repo" --arg path ".github/workflows/$CI_WORKFLOW" \
+            --arg before "$(jq -r '.merged_at' <<< "$pr")" --argjson bot "$BOT_ID" \
+            '[.[] | select(.event == "pull_request" and .path == $path and .head_branch == $branch and .head_sha == $sha
+                and .head_repository.full_name == $repo and .actor.id == $bot and .created_at <= $before)] | max_by(.id) // empty' <<< "$runs")"
+          [ -n "$run" ] || keep "no CI run of the promotion pull request was found."
+          check="$(suite_check "$(jq -r '.check_suite_id' <<< "$run")" "$sha" <<< "$checks")"
+          jq -e '.status == "completed" and .conclusion == "success"' <<< "$check" > /dev/null \
+            || keep "'$REQUIRED_CHECK' did not succeed in $(jq -r '.html_url' <<< "$run"), the last CI run before #$number was merged."
+
+          rc=0
+          ref="$(read_api "repos/$repo/git/ref/heads/$branch")" || rc=$?
+          if [ "$rc" -eq 4 ]; then
+            echo "$branch was already deleted."
+            summary "\`$branch\` was already deleted."
+            exit 0
+          fi
+          [ "$rc" -eq 0 ] || keep "it could not be read."
+          jq -e --arg sha "$sha" '.object.type == "commit" and .object.sha == $sha' <<< "$ref" > /dev/null || keep "it no longer points to $sha."
+          rc=0
+          bot_api "repos/$repo/git/refs/heads/$branch" --method DELETE > /dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "Deleted $branch."
+            summary "Deleted \`$branch\`."
+          elif [ "$rc" -eq 22 ] && grep -qi 'reference does not exist' "$API_ERR"; then
+            echo "$branch was already deleted."
+            summary "\`$branch\` was already deleted."
+          else
+            keep "GitHub refused to delete it ($(tr '\n' ' ' < "$API_ERR" | cut -c1-300)). The App must be allowed to delete promote branches; delete it manually or promote again after that change."
+          fi

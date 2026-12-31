@@ -10,7 +10,8 @@ namespace OnlineContract.Data
         {
             if (string.IsNullOrWhiteSpace(email)) return null;
             var norm = email.Trim().ToLowerInvariant();
-            return await db.AxUsers.FirstOrDefaultAsync(u => ((u.Email ?? "").ToLower() == norm) && !u.IsDeleted && u.IsActive);
+            // Team accounts cannot sign in, so they must not receive password reset links either.
+            return await db.AxUsers.FirstOrDefaultAsync(u => ((u.Email ?? "").ToLower() == norm) && !u.IsDeleted && u.IsActive && !u.IsGroup);
         }
     }
 }

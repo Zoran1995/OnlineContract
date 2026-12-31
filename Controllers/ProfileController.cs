@@ -70,6 +70,15 @@ namespace OnlineContract.Controllers
             if (postal.Length != 5)
                 return JsonResultHelper.StableJson(_env, new { success = false, message = "Postal code must be exactly 5 characters." });
 
+            var lengthError = FieldLimits.FirstViolation(
+                (dto.FirstName, FieldLimits.UserFirstName, "First name"),
+                (dto.LastName, FieldLimits.UserLastName, "Last name"),
+                (dto.Email, FieldLimits.UserEmail, "Email"),
+                (dto.City, FieldLimits.UserCity, "City"),
+                (dto.StreetAddress, FieldLimits.UserStreetAddress, "Street address"));
+            if (lengthError != null)
+                return JsonResultHelper.StableJson(_env, new { success = false, message = lengthError });
+
             var code = dto.Code.Trim();
             if (!System.Text.RegularExpressions.Regex.IsMatch(code, "^[A-Za-z][A-Za-z0-9._-]{2,29}$"))
                 return JsonResultHelper.StableJson(_env, new { success = false, message = "Username must start with a letter and be 3-30 chars (letters, digits, ., _, -)." });

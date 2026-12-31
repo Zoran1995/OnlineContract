@@ -26,6 +26,9 @@ packages/
 # Publish output
 wwwroot/dist/
 
+# Generated reports
+ReportGeneration/
+
 # Temporary files
 *.tmp
 *.temp
@@ -36,3 +39,5 @@ wwwroot/dist/
 # OS-specific
 Thumbs.db
 .DS_Store
+# ASP.NET Core Data Protection keys (machine specific secrets)
+keys/

@@ -21,7 +21,7 @@ namespace OnlineContract.Models
         public string? Comment { get; set; }
 
         [Column("subject")]
-        [MaxLength(250)]
+        [MaxLength(OnlineContract.Helpers.FieldLimits.NoteSubject)]
         public string Subject { get; set; } = "";
 
         [Column("is_main")]

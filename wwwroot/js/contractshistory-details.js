@@ -11,8 +11,9 @@
   const btnOpen = document.getElementById('btnOpen');
   const btnDelete = document.getElementById('btnDelete');
   const btnSave = document.getElementById('btnSave');
-  const submitCOD = document.getElementById('submitCOD');
-  const submitOnline = document.getElementById('submitOnline');
+  // Note: submitCOD and submitOnline are queried in init() after DOM is ready
+  let submitCOD = null;
+  let submitOnline = null;
   const statItemsEl = document.getElementById('statItems');
   const statTotalEl = document.getElementById('statTotal');
   const statDateEl = document.getElementById('statDate');
@@ -36,17 +37,19 @@
 
   function updateButtons(){
     const hasSel = !!selectedId;
+    const isDraft = contractState.toLowerCase() === 'draft';
     btnOpen && (btnOpen.disabled = !hasSel);
-    btnDelete && (btnDelete.disabled = !hasSel || contractState !== 'Draft');
-    btnSave && (btnSave.disabled = (contractState !== 'Draft'));
-    if (submitCOD) {
-      const submitLabel = submitCOD.parentElement && submitCOD.parentElement.parentElement && submitCOD.parentElement.parentElement.previousElementSibling;
-      if (submitLabel) {
-        const disable = (contractState !== 'Draft');
-        try { submitLabel.disabled = disable; } catch {}
-        try { if (disable) submitLabel.setAttribute('disabled', 'true'); else submitLabel.removeAttribute('disabled'); } catch {}
-        try { submitLabel.setAttribute('aria-disabled', disable ? 'true' : 'false'); } catch {}
-        try { submitLabel.classList.toggle('btn-disabled', disable); } catch {}
+    btnDelete && (btnDelete.disabled = !hasSel || !isDraft);
+    btnSave && (btnSave.disabled = !isDraft);
+    // Disable submit dropdown when not Draft
+    const submitDropdownBtn = document.getElementById('submitDropdownBtn');
+    if (submitDropdownBtn) {
+      if (!isDraft) {
+        submitDropdownBtn.classList.add('btn-disabled');
+        submitDropdownBtn.disabled = true;
+      } else {
+        submitDropdownBtn.classList.remove('btn-disabled');
+        submitDropdownBtn.disabled = false;
       }
     }
   }
@@ -153,12 +156,22 @@
         { val: r.itemStateText || String(r.itemStateId || ''), attr: null },
         { val: r.inputDt || '', attr: null }
       ];
-      for (const c of cells){ const td = document.createElement('td'); td.textContent = c.val; if (c.attr) td.setAttribute('data-col', c.attr); tr.appendChild(td); }
+      for (const c of cells){ const td = document.createElement('td'); td.textContent = c.val; if (c.attr) td.setAttribute('data-col', c.attr); if (c.attr === 'qty') td.classList.add('text-center'); if (c.attr === 'price') td.classList.add('text-right'); tr.appendChild(td); }
+      // Also align total column (6th cell, index 5)
+      const totalCell = tr.children[5]; if (totalCell) totalCell.classList.add('text-right');
       tbody.appendChild(tr);
     });
   }
 
   async function init(){
+    // Close dropdown when clicking outside
+    document.addEventListener('click', (e) => {
+      const menuContent = document.getElementById('submitMenuContent');
+      if (menuContent && !e.target.closest('#submitDropdown')) {
+        menuContent.style.display = 'none';
+      }
+    });
+    
     try {
       const role = parseInt(localStorage.getItem('roleId')||'0',10) || 0;
       const isLoggedIn = !!localStorage.getItem('userId');
@@ -244,7 +257,7 @@
   }
 
   btnSave?.addEventListener('click', async () => {
-    if (contractState !== 'Draft') return;
+    if (contractState.toLowerCase() !== 'draft') return;
     try {
       const res = await fetch(`/api/contracts/${contractId}/save`, {
         method:'POST',
@@ -252,21 +265,29 @@
         headers:{'Accept':'application/json','Content-Type':'application/json'},
         body: JSON.stringify({ contractStamp: headerStamp })
       });
-      if (res.ok){ try { showToast('info','Your changes have been saved successfully.'); } catch {} await loadHeader(); }
-      else { try { showToast('error','Save failed. Please try again.'); } catch {} }
+      const j = await res.json().catch(() => ({}));
+      // e.g. "Insufficient stock" comes back as HTTP 200 with success:false
+      if (res.ok && j.success !== false){ try { showToast('info', j.message || 'Your changes have been saved successfully.'); } catch {} await loadHeader(); }
+      else {
+        const msg = j.message || (res.status === 409 ? 'This order was changed in the meantime. Please reload the page and try again.' : 'Save failed. Please try again.');
+        try { showToast('error', msg); } catch {}
+      }
     } catch {}
   });
 
-  submitCOD?.addEventListener('click', async () => { await submit('cod'); });
-  submitOnline?.addEventListener('click', async () => { await submit('online'); });
   async function submit(method){
-    if (contractState !== 'Draft') return;
+    console.log('[Submit] method:', method, 'contractState:', contractState);
+    if (contractState.toLowerCase() !== 'draft') {
+      console.log('[Submit] Not draft state, returning');
+      return;
+    }
     const now = Date.now();
     if (method === 'online' && now < submitDebounceUntil) return;
     try{
       const res = await fetch(`/api/contracts/${contractId}/submit?method=${encodeURIComponent(method)}`, { method:'POST', credentials:'include', headers:{'Accept':'application/json'} });
       const j = await res.json().catch(()=>({}));
-      if (res.ok){
+      // Business errors (insufficient stock, incomplete profile, ...) come back as HTTP 200 with success:false
+      if (res.ok && j.success !== false){
         if (method === 'online' && j && j.redirectUrl){
           // Guard multiple submits
           submitDebounceUntil = Date.now() + 5000;
@@ -308,6 +329,52 @@
     } catch{}
   }
 
+  // The simulation modal is wired once; its handlers use the reference of the payment that opened it last.
+  // (Wiring it on every open left stale handlers behind, and a failed "Success" click could not be retried.)
+  let simulateReference = '';
+  let simulateModalWired = false;
+  function wireSimulatePaymentModal(dlg, btnOk, btnFail, btnCancel){
+    if (simulateModalWired) return;
+    simulateModalWired = true;
+    let busy = false;
+    btnOk.addEventListener('click', async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try{
+        const r = await fetch('/api/payments/wspay/mock-callback', { method:'POST', headers:{'Accept':'application/json','Content-Type':'application/json'}, body: JSON.stringify({ reference: simulateReference, status: 'Succeeded', contractId }) });
+        const js = await r.json().catch(()=>({}));
+        if (r.ok && js && js.success){
+          try { dlg.close(); } catch {}
+          // Refresh header and items to show Submitted state
+          await loadHeader(); await loadItems(); updateButtons();
+        } else {
+          try { showToast('error', (js && js.message) || 'Payment failed. Please try again.'); } catch {}
+          ensureTryAgainButton();
+        }
+      }catch{}
+      finally { busy = false; }
+    });
+    btnFail.addEventListener('click', async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      busy = true;
+      try{
+        const r = await fetch('/api/payments/wspay/mock-callback', { method:'POST', headers:{'Accept':'application/json','Content-Type':'application/json'}, body: JSON.stringify({ reference: simulateReference, status: 'Failed', contractId }) });
+        const js = await r.json().catch(()=>({}));
+        try { showToast('error', (js && js.message) || 'Payment failed. Please try again.'); } catch {}
+        ensureTryAgainButton();
+        try { dlg.close(); } catch {}
+      }catch{}
+      finally { busy = false; }
+    });
+    btnCancel.addEventListener('click', (e) => {
+      e.preventDefault();
+      try { dlg.close(); } catch {}
+      try { window.location.href = '/payments/wspay/return/cancel'; } catch {}
+    });
+  }
+
   function openSimulatePaymentModal(reference){
     try{
       const dlg = document.getElementById('simulatePaymentModal');
@@ -316,40 +383,9 @@
       const btnFail = document.getElementById('btnSimPayFailure');
       const btnCancel = document.getElementById('btnSimPayCancel');
       if (!dlg || !dlg.showModal || !btnOk || !btnFail || !btnCancel) return;
-      if (refEl) refEl.textContent = reference || '';
-      const onSuccess = async (e) => {
-        e.preventDefault();
-        try{
-          const r = await fetch('/api/payments/wspay/mock-callback', { method:'POST', headers:{'Accept':'application/json','Content-Type':'application/json'}, body: JSON.stringify({ reference, status: 'Succeeded', contractId }) });
-          const js = await r.json().catch(()=>({}));
-          if (r.ok && js && js.success){
-            try { dlg.close(); } catch {}
-            // Refresh header and items to show Submitted state
-            await loadHeader(); await loadItems(); updateButtons();
-          } else {
-            try { showToast('error', (js && js.message) || 'Payment failed. Please try again.'); } catch {}
-            ensureTryAgainButton();
-          }
-        }catch{}
-      };
-      const onFailure = async (e) => {
-        e.preventDefault();
-        try{
-          const r = await fetch('/api/payments/wspay/mock-callback', { method:'POST', headers:{'Accept':'application/json','Content-Type':'application/json'}, body: JSON.stringify({ reference, status: 'Failed', contractId }) });
-          const js = await r.json().catch(()=>({}));
-          try { showToast('error', (js && js.message) || 'Payment failed. Please try again.'); } catch {}
-          ensureTryAgainButton();
-          try { dlg.close(); } catch {}
-        }catch{}
-      };
-      const onCancel = (e) => {
-        e.preventDefault();
-        try { dlg.close(); } catch {}
-        try { window.location.href = '/payments/wspay/return/cancel'; } catch {}
-      };
-      btnOk.addEventListener('click', onSuccess, { once: true });
-      btnFail.addEventListener('click', onFailure, { once: true });
-      btnCancel.addEventListener('click', onCancel, { once: true });
+      simulateReference = reference || '';
+      if (refEl) refEl.textContent = simulateReference;
+      wireSimulatePaymentModal(dlg, btnOk, btnFail, btnCancel);
       try { dlg.showModal(); } catch{}
     }catch{}
   }
@@ -397,6 +433,10 @@
       submitOnline.parentElement?.appendChild(btn);
     } catch{}
   }
+
+  // Expose submit functions globally for inline onclick handlers
+  window.submitOrderCOD = () => submit('cod');
+  window.submitOrderOnline = () => submit('online');
 
   prevPage?.addEventListener('click', () => { if (page>1){ page--; loadItems(); }});
   nextPage?.addEventListener('click', () => { if (page<totalPages){ page++; loadItems(); }});

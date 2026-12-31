@@ -78,23 +78,23 @@
             <span class="material-icons mr-1">save</span>
             Save
           </button>
-          <div class="dropdown dropdown-end">
-            <label tabindex="0" class="btn btn-primary btn-sm btn-sheen">
+          <div class="relative inline-block" id="submitDropdown">
+            <button type="button" class="btn btn-primary btn-sm btn-sheen" id="submitDropdownBtn" onclick="var m=document.getElementById('submitMenuContent'); var r=this.getBoundingClientRect(); if(m.style.display==='block'){m.style.display='none';}else{m.style.display='block'; m.style.top=(r.bottom+2)+'px'; m.style.right=(window.innerWidth-r.right)+'px';}">
               <span class="material-icons mr-1">send</span>
               Submit Order
-            </label>
-            <ul tabindex="0" class="dropdown-content menu bg-base-100 rounded-box z-[1] w-52 p-2 shadow-lg">
+            </button>
+            <ul id="submitMenuContent" class="fixed menu bg-base-100 rounded-box w-52 p-2 shadow-xl border border-base-300" style="display: none; z-index: 9999;" role="menu">
               <li>
-                <a id="submitCOD" class="flex items-center gap-2">
+                <button type="button" id="submitCOD" class="flex items-center gap-2 w-full text-left" role="menuitem" onclick="event.stopPropagation(); document.getElementById('submitMenuContent').style.display='none'; window.submitOrderCOD();">
                   <span class="material-icons text-amber-600">account_balance_wallet</span>
                   Cash on Delivery
-                </a>
+                </button>
               </li>
               <li>
-                <a id="submitOnline" class="flex items-center gap-2">
+                <button type="button" id="submitOnline" class="flex items-center gap-2 w-full text-left" role="menuitem" onclick="event.stopPropagation(); document.getElementById('submitMenuContent').style.display='none'; window.submitOrderOnline();">
                   <span class="material-icons text-emerald-600">credit_card</span>
                   Online Payment
-                </a>
+                </button>
               </li>
             </ul>
           </div>

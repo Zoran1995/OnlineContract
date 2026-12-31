@@ -1,0 +1,791 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main, 'release/*']
+  push:
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to a pull request cancels its outdated run; every push to develop or main gets its own run.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  NUGET_XMLDOC_MODE: skip
+
+jobs:
+  dotnet:
+    name: .NET tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ONLINECONTRACT_REQUIRE_SQLSERVER: 'true'
+      RESULTS_DIR: ci-results/dotnet
+    steps:
+      # Actions are pinned to the commits of their releases (the major tags pointed to the same commits).
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start SQL Server 2022
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sa_password="Ci-$(openssl rand -hex 16)-Aa1!"
+          echo "::add-mask::$sa_password"
+          echo "SA_PASSWORD=$sa_password" >> "$GITHUB_ENV"
+          echo "ONLINECONTRACT_TEST_SQLSERVER=Server=localhost,1433;User Id=sa;Password=$sa_password;TrustServerCertificate=True;Connect Timeout=30" >> "$GITHUB_ENV"
+          # Test databases inherit the server collation, so it matches the development SQL Server.
+          # The image is pinned to the digest of 2022-latest that the CI runs were verified with; update it deliberately.
+          docker run --detach --name mssql \
+            --env ACCEPT_EULA=Y --env MSSQL_PID=Developer --env MSSQL_COLLATION=Latin1_General_CI_AS \
+            --env "MSSQL_SA_PASSWORD=$sa_password" \
+            --publish 1433:1433 \
+            mcr.microsoft.com/mssql/server:2022-latest@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff
+
+      - name: Set up .NET 9
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        env:
+          # A private install folder keeps the runner's preinstalled newer SDKs off PATH.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Check .NET SDK
+        run: |
+          dotnet --list-sdks
+          version="$(dotnet --version)"
+          [[ "$version" == 9.* ]] || { echo "::error::Expected a .NET 9 SDK, got $version."; exit 1; }
+
+      - name: Check that every project is in the solution
+        run: |
+          set -euo pipefail
+          # The solution is what gets restored, built and tested: a project outside it would silently not be.
+          mapfile -t projects < <(git ls-files -- '*.csproj' '*.fsproj' '*.vbproj' | grep -vE '(^|/)node_modules/')
+          [ "${#projects[@]}" -gt 0 ] || { echo "::error::No .NET projects found."; exit 1; }
+          solution_projects="$(dotnet sln OnlineContract.sln list | sed -e 's|\\|/|g' -e 's/\r$//')"
+          missing=0
+          for project in "${projects[@]}"; do
+            grep -qxF "$project" <<< "$solution_projects" || { echo "::error::$project is not in OnlineContract.sln."; missing=$((missing + 1)); }
+          done
+          [ "$missing" -eq 0 ]
+          echo "All ${#projects[@]} project(s) are in OnlineContract.sln."
+
+      - name: Restore
+        run: dotnet restore OnlineContract.sln
+
+      - name: Build
+        run: dotnet build OnlineContract.sln --configuration Release --no-restore
+
+      - name: Wait for SQL Server
+        timeout-minutes: 5
+        run: |
+          for attempt in $(seq 1 60); do
+            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$SA_PASSWORD" -Q "SELECT 1" > /dev/null 2>&1; then
+              echo "SQL Server is ready (attempt $attempt)."
+              exit 0
+            fi
+            sleep 3
+          done
+          docker logs mssql
+          echo "::error::SQL Server did not become ready."
+          exit 1
+
+      - name: Discover tests
+        run: |
+          set -euo pipefail
+          # Test projects are the projects of the solution that MSBuild evaluates as test projects (IsTestProject), so a new
+          # test project is found whatever its name; the solution contains every project (checked above).
+          mapfile -t projects < <(dotnet sln OnlineContract.sln list | sed -e 's|\\|/|g' -e 's/\r$//' | grep -E '\.(cs|fs|vb)proj$')
+          test_projects=()
+          for project in "${projects[@]}"; do
+            is_test="$(dotnet msbuild "$project" -getProperty:IsTestProject -p:Configuration=Release | tail -n 1 | tr -d '[:space:]')" \
+              || { echo "::error::MSBuild could not evaluate $project."; exit 1; }
+            if [ "${is_test,,}" = true ]; then test_projects+=("$project"); fi
+          done
+          [ "${#test_projects[@]}" -gt 0 ] || { echo "::error::OnlineContract.sln contains no test projects."; exit 1; }
+          mkdir -p "$RESULTS_DIR"
+          printf '%s\n' "${test_projects[@]}" > "$RESULTS_DIR/test-projects.txt"
+          # One project at a time, each into its own folder: when several projects list their tests at once, the lists are
+          # interleaved. Test names are the indented lines after the header (VSTest indents them by four spaces).
+          total=0
+          problems=0
+          for i in "${!test_projects[@]}"; do
+            project="${test_projects[$i]}"
+            folder="$RESULTS_DIR/project-$((i + 1))"
+            mkdir -p "$folder"
+            status=0
+            dotnet test "$project" --configuration Release --no-build --list-tests > "$folder/discovered-tests.txt" 2>&1 || status=$?
+            cat "$folder/discovered-tests.txt"
+            # Prints the number of tests, then the first other text after the header (e.g. "No test is available").
+            mapfile -t parsed < <(awk '/The following Tests are available:/ { listing = 1; next } !listing { next }
+              /^[[:space:]]+[^[:space:]]/ { n++; next } /^[[:space:]]*$/ || /^Test run for / || /^VSTest version/ { next }
+              !problem { problem = $0 } END { print n + 0; print problem }' "$folder/discovered-tests.txt")
+            count="${parsed[0]}"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Test discovery failed for $project (exit status $status)."
+              problems=$((problems + 1))
+            elif ! grep -q 'The following Tests are available:' "$folder/discovered-tests.txt"; then
+              echo "::error::Test discovery printed no list of tests for $project."
+              problems=$((problems + 1))
+            elif [ -n "${parsed[1]:-}" ]; then
+              echo "::error::Test discovery reported a problem for $project: ${parsed[1]}"
+              problems=$((problems + 1))
+            elif [ "$count" -eq 0 ]; then
+              echo "::error::Test discovery found no tests in $project."
+              problems=$((problems + 1))
+            fi
+            echo "$project: $count test(s) discovered."
+            total=$((total + count))
+          done
+          echo "Discovered $total tests in ${#test_projects[@]} test project(s)."
+          [ "$problems" -eq 0 ] && [ "$total" -gt 0 ]
+
+      - name: Run tests
+        # One test project at a time, each into its own folder. A test that hangs for 10 minutes is stopped and named in the
+        # log instead of running into the job timeout.
+        run: |
+          set -uo pipefail
+          mapfile -t test_projects < "$RESULTS_DIR/test-projects.txt"
+          status=0
+          for i in "${!test_projects[@]}"; do
+            dotnet test "${test_projects[$i]}" --configuration Release --no-build \
+              --results-directory "$RESULTS_DIR/project-$((i + 1))" --logger "trx;LogFilePrefix=results" \
+              --blame-hang-timeout 10m --blame-hang-dump-type none || status=1
+          done
+          exit "$status"
+
+      - name: Verify test results
+        if: always()
+        shell: python3 {0}
+        run: |
+          import glob
+          import os
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          ns = '{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}'
+          results_dir = os.environ['RESULTS_DIR']
+          errors = []
+          HEADER = 'The following Tests are available:'
+
+
+          def method(name):
+              # A theory can expand into more cases at run time than discovery lists, so discovery is matched per method.
+              return name.split('(', 1)[0].strip()
+
+
+          def plain(name):
+              # The method part of a discovered name without the type arguments of a generic test method: M<Int32>(x: 1) -> M.
+              name = method(name)
+              depth = 0
+              for k in range(len(name) - 1, -1, -1) if name.endswith('>') else ():
+                  depth += {'>': 1, '<': -1}.get(name[k], 0)
+                  if depth == 0:
+                      return name[:k]
+              return name
+
+
+          def read_listing(path):
+              # Test names are the indented lines after the header (VSTest indents them by four spaces). Any other text after it,
+              # such as "No test is available" or an exception, means that discovery failed.
+              headers, names, problems = 0, [], []
+              with open(path, encoding='utf-8', errors='replace') as lines:
+                  for line in lines:
+                      line = line.rstrip('\r\n')
+                      if HEADER in line:
+                          headers += 1
+                      elif headers and line[:1].isspace() and line.strip():
+                          names.append(line.strip())
+                      elif headers and line.strip() and not line.startswith(('Test run for ', 'VSTest version')):
+                          problems.append(line.strip())
+              return headers, names, problems
+
+
+          def read_trx(path):
+              try:
+                  return [(result.get('testName'), result.get('outcome'))
+                          for result in ET.parse(path).getroot().iter(ns + 'UnitTestResult')]
+              except ET.ParseError as error:
+                  errors.append(f'{path} is not a valid result file: {error}.')
+                  return []
+
+
+          # Test methods declared in the C# source. A test that is not public, not in a test project, excluded from the build or in
+          # an abstract class that nothing derives from never runs, and discovery does not mention it; this finds it. Comments and
+          # string literals are skipped, and namespaces, nested, inherited and generic classes are followed to the names that xUnit
+          # discovers. Code inside #if blocks counts as compiled.
+          LITERAL = re.compile(r'([$@]*)("+|\')')
+          TOKEN = re.compile(r'@?[^\W\d]\w*|\d[\w.]*|=>|::|\S')
+          NOT_A_NAME = {'abstract', 'async', 'base', 'checked', 'default', 'extern', 'internal', 'nameof', 'new', 'override',
+                        'partial', 'private', 'protected', 'public', 'readonly', 'required', 'sealed', 'sizeof', 'static', 'this',
+                        'typeof', 'unchecked', 'unsafe', 'virtual', 'void', 'volatile', 'where'}
+
+
+          def read_literal(text, i):
+              # Returns the end of the string or character literal at i, and its text.
+              m = LITERAL.match(text, i)
+              prefix, quotes = m.group(1), m.group(2)
+              if quotes == "'":
+                  j = m.end()
+                  while j < len(text) and text[j] not in "'\n":
+                      j += 2 if text[j] == '\\' else 1
+                  return j + 1, ''
+              if '@' not in prefix and len(quotes) >= 3:
+                  end = text.find(quotes, m.end())
+                  end = len(text) if end < 0 else end
+                  return end + len(quotes), text[m.end():end]
+              if '@' not in prefix and len(quotes) == 2:
+                  return m.end(), ''
+              verbatim, interpolated = '@' in prefix, '$' in prefix
+              j, out = m.start(2) + 1, []
+              while j < len(text):
+                  c = text[j]
+                  if c == '"':
+                      if verbatim and text.startswith('""', j):
+                          out.append('"')
+                          j += 2
+                          continue
+                      return j + 1, ''.join(out)
+                  if c == '\\' and not verbatim:
+                      out.append(text[j + 1:j + 2])
+                      j += 2
+                  elif c == '\n' and not verbatim:
+                      return j, ''.join(out)
+                  elif interpolated and c in '{}':
+                      if text.startswith(c * 2, j):
+                          out.append(c)
+                          j += 2
+                      else:
+                          j = skip_hole(text, j + 1)
+                          out.append('{}')
+                  else:
+                      out.append(c)
+                      j += 1
+              return j, ''.join(out)
+
+
+          def skip_hole(text, j):
+              # Code inside an interpolation hole, up to its closing brace.
+              depth = 0
+              while j < len(text):
+                  if LITERAL.match(text, j):
+                      j = read_literal(text, j)[0]
+                      continue
+                  c = text[j]
+                  if c in '([{':
+                      depth += 1
+                  elif c in ')]' or (c == '}' and depth):
+                      depth -= 1
+                  elif c == '}':
+                      return j + 1
+                  j += 1
+              return j
+
+
+          def lex(text):
+              # (kind, value, line) tokens; comments and preprocessor lines are dropped, literals become 'str' tokens.
+              tokens, i, line, line_start = [], 0, 1, True
+              while i < len(text):
+                  c = text[i]
+                  if c == '\n':
+                      line, line_start, i = line + 1, True, i + 1
+                  elif c.isspace() or c == '\ufeff':
+                      i += 1
+                  elif c == '#' and line_start or text.startswith('//', i):
+                      end = text.find('\n', i)
+                      i = len(text) if end < 0 else end
+                  elif text.startswith('/*', i):
+                      end = text.find('*/', i + 2)
+                      end = len(text) if end < 0 else end + 2
+                      line, i = line + text.count('\n', i, end), end
+                  elif c in '$@"\'' and LITERAL.match(text, i):
+                      end, value = read_literal(text, i)
+                      tokens.append(('str', value, line))
+                      line, line_start, i = line + text.count('\n', i, end), False, end
+                  else:
+                      value = TOKEN.match(text, i).group(0)
+                      kind = 'id' if value[0].isalpha() or value[0] in '_@' else 'p'
+                      tokens.append((kind, value, line))
+                      line_start, i = False, i + len(value)
+              return tokens
+
+
+          OPEN, CLOSE = ('(', '[', '{'), (')', ']', '}')
+
+
+          def punct(token):
+              return token[1] if token[0] == 'p' else ''
+
+
+          def skip_group(tokens, i):
+              # Index after the bracket that closes the one at i.
+              depth = 0
+              for j in range(i, len(tokens)):
+                  if punct(tokens[j]) in OPEN:
+                      depth += 1
+                  elif punct(tokens[j]) in CLOSE:
+                      depth -= 1
+                      if depth == 0:
+                          return j + 1
+              return len(tokens)
+
+
+          def skip_expression(tokens, i):
+              # Index after the semicolon that ends the expression starting at i.
+              depth = 0
+              for j in range(i, len(tokens)):
+                  value = punct(tokens[j])
+                  if value in OPEN:
+                      depth += 1
+                  elif value in CLOSE:
+                      depth -= 1
+                  elif value == ';' and depth <= 0:
+                      return j + 1
+              return len(tokens)
+
+
+          def split_top(tokens, separator):
+              # Splits at separators outside brackets and outside type argument lists.
+              parts, part, brackets, angles = [], [], 0, 0
+              for token in tokens:
+                  value = punct(token)
+                  brackets += 1 if value in OPEN else -1 if value in CLOSE else 0
+                  if brackets == 0:
+                      angles += 1 if value == '<' else -1 if value == '>' else 0
+                  if value == separator and brackets == 0 and angles <= 0:
+                      parts.append(part)
+                      part = []
+                  else:
+                      part.append(token)
+              return parts + [part]
+
+
+          def simple_name(tokens):
+              # Last identifier of a qualified name such as global::A.B<int>(x), without a trailing "Attribute".
+              names = []
+              for kind, value, _ in tokens:
+                  if kind == 'id':
+                      names.append(value)
+                  elif value not in ('.', '::'):
+                      break
+              name = names[-1].lstrip('@') if names else ''
+              return name[:-9] if name.endswith('Attribute') and len(name) > 9 else name
+
+
+          def read_attributes(tokens, i, attributes):
+              end = skip_group(tokens, i)
+              for part in split_top(tokens[i + 1:end - 1], ','):
+                  if len(part) > 1 and part[0][0] == 'id' and punct(part[1]) == ':':
+                      part = part[2:]
+                  name = simple_name(part)
+                  if name:
+                      open_paren = next((k for k, t in enumerate(part) if punct(t) == '('), None)
+                      attributes.append((name, part[open_paren + 1:-1] if open_paren is not None else []))
+              return end
+
+
+          def declaration(header):
+              # ('namespace', parts), ('type', info) or ('method', name, line) for the tokens before { ; or =>, else None.
+              if header and header[0][:2] == ('id', 'namespace'):
+                  return 'namespace', [value for kind, value, _ in header[1:] if kind == 'id']
+              depth = 0
+              for k, (kind, value, line) in enumerate(header):
+                  if punct(header[k]) in ('(', '['):
+                      if depth == 0 and value == '(':
+                          break
+                      depth += 1
+                  elif punct(header[k]) in (')', ']'):
+                      depth -= 1
+                  elif kind == 'id' and depth == 0 and value in ('class', 'struct', 'interface', 'record', 'enum'):
+                      name = k + (2 if value == 'record' and k + 1 < len(header) and header[k + 1][1] in ('class', 'struct') else 1)
+                      if name >= len(header) or header[name][0] != 'id':
+                          return None
+                      rest, bases, level = header[name + 1:], [], 0
+                      for n, token in enumerate(rest):
+                          level += 1 if punct(token) in ('(', '[', '<') else -1 if punct(token) in (')', ']', '>') else 0
+                          if token[:2] == ('id', 'where') and level == 0:
+                              break
+                          if punct(token) == ':' and level == 0:
+                              tail = rest[n + 1:]
+                              tail = tail[:next((m for m, t in enumerate(tail) if t[:2] == ('id', 'where')), len(tail))]
+                              bases = [simple_name([t for t in part if t[1] != 'global']) for part in split_top(tail, ',')]
+                              break
+                      modifiers = {v for kd, v, _ in header[:k] if kd == 'id'}
+                      return 'type', {'name': header[name][1].lstrip('@'), 'line': header[name][2], 'keyword': value,
+                                      'abstract': 'abstract' in modifiers, 'generic': bool(rest) and punct(rest[0]) == '<',
+                                      'bases': [b for b in bases if b]}
+              depth = 0
+              for k, (kind, value, line) in enumerate(header):
+                  if punct(header[k]) in ('(', '['):
+                      if depth == 0 and value == '(':
+                          j = k - 1
+                          if j >= 0 and punct(header[j]) == '>':
+                              level = 0
+                              while j >= 0:
+                                  level += {'>': 1, '<': -1}.get(punct(header[j]), 0)
+                                  j -= 1
+                                  if level == 0:
+                                      break
+                          if j >= 0 and header[j][0] == 'id' and header[j][1] not in NOT_A_NAME:
+                              return 'method', header[j][1].lstrip('@'), header[j][2]
+                      depth += 1
+                  elif punct(header[k]) in (')', ']'):
+                      depth -= 1
+              return None
+
+
+          def scan(path, types, methods):
+              with open(path, encoding='utf-8-sig', errors='replace') as source:
+                  tokens = lex(source.read())
+              scopes, file_namespace, attributes, header, i = [], [], [], [], 0
+              while i < len(tokens):
+                  kind, value, _ = tokens[i]
+                  if punct(tokens[i]) == '}':
+                      if scopes:
+                          scopes.pop()
+                      attributes, header, i = [], [], i + 1
+                  elif punct(tokens[i]) == '[' and not header:
+                      i = read_attributes(tokens, i, attributes)
+                  elif punct(tokens[i]) in ('{', ';', '=>'):
+                      found = declaration(header)
+                      outer = [scope for scope in scopes if 'chain' in scope]
+                      if found and found[0] == 'namespace':
+                          if value == ';':
+                              file_namespace = found[1]
+                          else:
+                              scopes.append({'ns': found[1]})
+                          i += 1
+                      elif found and found[0] == 'type':
+                          info = found[1]
+                          info.update(path=path, chain=(outer[-1]['chain'] if outer else []) + [info['name']],
+                                      namespace='.'.join(file_namespace + [part for s in scopes if 'ns' in s for part in s['ns']]))
+                          info['generic'] = info['generic'] or any(o['generic'] for o in outer)
+                          types.append(info)
+                          if value == '{':
+                              scopes.append(info)
+                          i = i + 1 if value == '{' else skip_expression(tokens, i)
+                      else:
+                          if found and found[0] == 'method' and outer and attributes:
+                              methods.append({'path': path, 'line': found[2], 'name': found[1], 'type': outer[-1], 'attributes': attributes})
+                          i = skip_group(tokens, i) if value == '{' else skip_expression(tokens, i) if value == '=>' else i + 1
+                      attributes, header = [], []
+                  elif punct(tokens[i]) in ('(', '['):
+                      j = skip_group(tokens, i)
+                      header.extend(tokens[i:j])
+                      i = j
+                  else:
+                      header.append(tokens[i])
+                      i += 1
+
+
+          def source_tests(discovered):
+              # Returns the declared test methods, those that discovery did not find, and those that cannot be checked.
+              files = subprocess.run(['git', 'ls-files', '-z', '--', '*.cs'], check=True, capture_output=True).stdout
+              types, methods = [], []
+              for path in filter(None, files.decode('utf-8').split('\0')):
+                  if not re.search(r'(^|/)node_modules/', path):
+                      scan(path, types, methods)
+              merged = {}
+              for t in types:
+                  # Partial classes: a class is abstract if any part says so, and has the bases of all parts.
+                  key = (t['namespace'], tuple(t['chain']), t['generic'])
+                  m = merged.setdefault(key, {**t, 'bases': []})
+                  m['abstract'] = m['abstract'] or t['abstract']
+                  m['bases'] += t['bases']
+              test_attributes, grew = {'Fact', 'Theory'}, True
+              while grew:
+                  before = len(test_attributes)
+                  test_attributes |= {simple_name([('id', t['name'], 0)]) for t in merged.values() if set(t['bases']) & test_attributes}
+                  grew = len(test_attributes) > before
+              names = {plain(name) for name in discovered}
+
+              def full_name(t):
+                  return (t['namespace'] + '.' if t['namespace'] else '') + '+'.join(t['chain'])
+
+              def concrete_subclasses(t):
+                  found, todo, seen = [], [t['name']], set()
+                  while todo:
+                      base = todo.pop()
+                      for key, d in merged.items():
+                          if base in d['bases'] and key not in seen:
+                              seen.add(key)
+                              todo.append(d['name'])
+                              if not d['abstract'] and not d['generic'] and d['keyword'] in ('class', 'record'):
+                                  found.append(d)
+                  return found
+
+              declared, missing, unchecked = [], [], []
+              for m in methods:
+                  tests = [args for name, args in m['attributes']
+                           if name in test_attributes or name.endswith('Fact') or name.endswith('Theory')]
+                  if not tests:
+                      continue
+                  declared.append(m)
+                  t = merged[(m['type']['namespace'], tuple(m['type']['chain']), m['type']['generic'])]
+                  display = None
+                  for args in tests:
+                      for part in split_top(args, ','):
+                          if len(part) > 2 and part[0][:2] == ('id', 'DisplayName') and punct(part[1]) == '=':
+                              display = part[2][1] if len(part) == 3 and part[2][0] == 'str' else ''
+                  if display == '':
+                      unchecked.append(f"{m['path']}:{m['line']} {m['name']}")
+                      continue
+                  if display is not None:
+                      found = any(name == display or name.startswith(display + '(') for name in discovered)
+                  elif t['abstract'] or t['generic'] or t['keyword'] == 'interface':
+                      found = any(f"{full_name(d)}.{m['name']}" in names for d in concrete_subclasses(t))
+                  else:
+                      found = f"{full_name(t)}.{m['name']}" in names
+                  if not found:
+                      missing.append(f"{m['path']}:{m['line']} " + (f"{full_name(t)}.{m['name']}" if display is None else f'"{display}"'))
+              return declared, missing, unchecked
+
+
+          projects = []
+          projects_file = os.path.join(results_dir, 'test-projects.txt')
+          if os.path.isfile(projects_file):
+              with open(projects_file, encoding='utf-8') as lines:
+                  projects = [line.strip() for line in lines if line.strip()]
+          if not projects:
+              errors.append('No test projects were discovered.')
+
+          rows, discovered, expected_files = [], [], set()
+          for number, project in enumerate(projects, 1):
+              folder = os.path.join(results_dir, f'project-{number}')
+              listing = os.path.join(folder, 'discovered-tests.txt')
+              if not os.path.isfile(listing):
+                  errors.append(f'{project}: its tests were not discovered.')
+                  rows.append((project, 0, 0, 0, 0))
+                  continue
+              headers, names, problems = read_listing(listing)
+              trx_files = sorted(glob.glob(os.path.join(folder, '*.trx')))
+              expected_files.update(map(os.path.realpath, trx_files))
+              executed = [result for path in trx_files for result in read_trx(path)]
+              not_passed = [f'{outcome}: {name}' for name, outcome in executed if outcome != 'Passed']
+              not_run = Counter(map(method, names)) - Counter(method(name) for name, _ in executed)
+              if not headers:
+                  errors.append(f'{project}: test discovery printed no list of tests.')
+              elif problems:
+                  errors.append(f'{project}: test discovery reported a problem: {problems[0]}')
+              elif not names:
+                  errors.append(f'{project}: test discovery found no tests.')
+              if len(trx_files) != headers:
+                  errors.append(f'{project}: {headers} test run(s) were discovered, but {len(trx_files)} result file(s) were written.')
+              if not_passed:
+                  errors.append(f'{project}: {len(not_passed)} tests did not pass (failed, skipped or not executed): ' + '; '.join(not_passed[:20]))
+              if not_run:
+                  errors.append(f'{project}: {sum(not_run.values())} discovered tests did not run: ' + ', '.join(sorted(not_run)[:20]))
+              discovered += names
+              rows.append((project, len(names), len(executed), len(executed) - len(not_passed), len(not_passed)))
+
+          unexpected = sorted(path for path in glob.glob(os.path.join(results_dir, '**', '*.trx'), recursive=True)
+                              if os.path.realpath(path) not in expected_files)
+          if unexpected:
+              errors.append('Result files outside the folders of the test projects: ' + ', '.join(unexpected[:10]))
+          if not discovered:
+              errors.append('Test discovery returned zero tests.')
+          declared, missing, unchecked = source_tests(discovered)
+          if not declared:
+              errors.append('No test methods were found in the source.')
+          if missing:
+              errors.append(f'{len(missing)} test methods in the source were not discovered (not public, not in a test project, '
+                            'in a class that never runs or not compiled?): ' + '; '.join(missing[:20]))
+
+          totals = [sum(row[k] for row in rows) for k in range(1, 5)]
+          report = ('### .NET tests\n\n| Test project | Discovered | Ran | Passed | Not passed |\n|---|---|---|---|---|\n'
+                    + ''.join(f'| {row[0]} | {row[1]} | {row[2]} | {row[3]} | {row[4]} |\n' for row in rows)
+                    + f'| **Total** | {totals[0]} | {totals[1]} | {totals[2]} | {totals[3]} |\n\n'
+                    + f'Test methods in the source: {len(declared)}, of which {len(missing)} not discovered'
+                    + (f' and {len(unchecked)} not checked (DisplayName is not a string literal)' if unchecked else '') + '.\n')
+          print(report)
+          if os.environ.get('GITHUB_STEP_SUMMARY'):
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(report)
+          for error in errors:
+              print(f'::error::{error}')
+          sys.exit(1 if errors else 0)
+
+      - name: Save SQL Server log
+        if: failure()
+        run: |
+          mkdir -p "$RESULTS_DIR"
+          docker logs mssql > "$RESULTS_DIR/sqlserver.log" 2>&1 || true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dotnet-test-results
+          path: ci-results/dotnet
+          if-no-files-found: warn
+          retention-days: 14
+
+  js:
+    name: JS tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RESULTS_DIR: ci-results/js
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Check application JavaScript syntax
+        run: |
+          set -euo pipefail
+          # Every script served from wwwroot/js must at least parse; most of them have no tests of their own.
+          mapfile -d '' -t scripts < <(git ls-files -z -- 'wwwroot/js/*.js' 'wwwroot/js/*.mjs' 'wwwroot/js/*.cjs')
+          [ "${#scripts[@]}" -gt 0 ] || { echo "::error::No JavaScript files found under wwwroot/js."; exit 1; }
+          failed=0
+          for script in "${scripts[@]}"; do
+            node --check "$script" || { echo "::error file=$script::$script does not parse."; failed=$((failed + 1)); }
+          done
+          echo "Checked ${#scripts[@]} file(s) under wwwroot/js; $failed do not parse."
+          [ "$failed" -eq 0 ]
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Discover tests
+        run: |
+          set -euo pipefail
+          # Every committed *.test.mjs, *.test.cjs and *.test.js file in the repository, except installed packages.
+          mapfile -d '' -t files < <(git ls-files -z -- '*.test.mjs' '*.test.cjs' '*.test.js' | grep -zvE '(^|/)node_modules/')
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No JavaScript test files (*.test.mjs, *.test.cjs, *.test.js) found."; exit 1; }
+          # A file that uses the Node.js test runner but does not match the pattern would never run: fail instead.
+          mapfile -d '' -t runners < <(git ls-files -z -- '*.js' '*.mjs' '*.cjs' | grep -zvE '(^|/)node_modules/' \
+            | xargs -0 -r grep -lZE "['\"]node:test['\"]" || true)
+          unmatched=0
+          discovered_list="$(printf '%s\n' "${files[@]}")"
+          for runner in "${runners[@]}"; do
+            grep -qxF "$runner" <<< "$discovered_list" \
+              || { echo "::error file=$runner::$runner uses node:test but is not named *.test.mjs, *.test.cjs or *.test.js."; unmatched=$((unmatched + 1)); }
+          done
+          [ "$unmatched" -eq 0 ]
+          mkdir -p "$RESULTS_DIR"
+          printf '%s\n' "${files[@]}" > "$RESULTS_DIR/discovered-files.txt"
+          echo "Discovered ${#files[@]} JavaScript test file(s):"
+          cat "$RESULTS_DIR/discovered-files.txt"
+
+      - name: Run tests
+        run: |
+          set -euo pipefail
+          mapfile -t files < "$RESULTS_DIR/discovered-files.txt"
+          node --test --test-timeout=60000 \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=junit --test-reporter-destination="$RESULTS_DIR/junit.xml" \
+            "${files[@]}"
+
+      - name: Verify test results
+        if: always()
+        shell: python3 {0}
+        run: |
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+
+          results_dir = os.environ['RESULTS_DIR']
+          errors = []
+
+
+          def canonical(path):
+              return os.path.normcase(os.path.realpath(path))
+
+
+          def is_file_level(case):
+              # Node reports a test file that defines no tests, fails to load or exits early as one test named after the file.
+              name, file = case.get('name', ''), case.get('file', '')
+              return bool(name and file) and canonical(name) == canonical(file)
+
+
+          def has_failed(case):
+              return case.find('failure') is not None or case.find('error') is not None
+
+
+          discovered = {}
+          listing = os.path.join(results_dir, 'discovered-files.txt')
+          if os.path.isfile(listing):
+              with open(listing, encoding='utf-8') as lines:
+                  discovered = {canonical(line.strip()): line.strip() for line in lines if line.strip()}
+          report_path = os.path.join(results_dir, 'junit.xml')
+          cases = list(ET.parse(report_path).getroot().iter('testcase')) if os.path.isfile(report_path) else []
+          tests = [case for case in cases if not is_file_level(case)]
+          broken_files = [case.get('name') for case in cases if is_file_level(case) and has_failed(case)]
+          failed = [case for case in tests if has_failed(case)]
+          skipped = [case for case in tests if case.find('skipped') is not None]
+          per_file = Counter(canonical(case.get('file', '')) for case in tests)
+
+          if not discovered:
+              errors.append('Test discovery found no JavaScript test files.')
+          if not tests:
+              errors.append('No JavaScript test results were reported.')
+          for path, shown in discovered.items():
+              if per_file[path] == 0:
+                  errors.append(f'{shown} reported no tests.')
+          if broken_files:
+              errors.append(f'{len(broken_files)} test files failed to load or exited early: ' + '; '.join(broken_files[:20]))
+          if failed:
+              errors.append(f'{len(failed)} tests failed: ' + '; '.join(case.get('name', '?') for case in failed[:20]))
+          if skipped:
+              errors.append(f'{len(skipped)} tests were skipped or marked todo: ' + '; '.join(case.get('name', '?') for case in skipped[:20]))
+
+          report = ('### JavaScript tests\n\n| Test files | Ran | Passed | Failed | Skipped | Broken files |\n|---|---|---|---|---|---|\n'
+                    f'| {len(discovered)} | {len(tests)} | {len(tests) - len(failed) - len(skipped)} | {len(failed)} | {len(skipped)} | {len(broken_files)} |\n')
+          print(report)
+          if os.environ.get('GITHUB_STEP_SUMMARY'):
+              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+                  summary.write(report)
+          for error in errors:
+              print(f'::error::{error}')
+          sys.exit(1 if errors else 0)
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: js-test-results
+          path: ci-results/js
+          if-no-files-found: warn
+          retention-days: 14
+
+  all-tests:
+    name: All Tests
+    # always(): a failed, cancelled or skipped test job must turn this check red, never leave it skipped (skipped counts as passing).
+    if: always()
+    needs: [dotnet, js]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every test job to succeed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'length > 0 and all(.[]; .result == "success")' > /dev/null \
+            || { echo "::error::Every test job must succeed."; exit 1; }

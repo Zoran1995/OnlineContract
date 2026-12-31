@@ -62,9 +62,12 @@ namespace OnlineContract.Helpers
         SuccessfulNothingProcessed = 39
     }
 
+    /// <summary>
+    /// lookup_set ids of the 'ApprovalRuleContext' set (same ids as Database/seed.sql and the Approval Rules page).
+    /// </summary>
     public enum ApprovalRuleContext
     {
-        RefundPayment = 40,
-        ContractWriteOff = 41
+        RefundPayment = 41,
+        ContractWriteOff = 42
     }
 }

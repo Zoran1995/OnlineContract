@@ -137,6 +137,12 @@
         Cancel Order
       </h3>
       <p class="mb-4 text-gray-700">Are you sure you want to cancel this order? This action cannot be undone.</p>
+      <div class="form-control mb-4">
+        <label class="label" for="cancelReason">
+          <span class="label-text font-medium">Reason for cancellation</span>
+        </label>
+        <textarea id="cancelReason" class="textarea textarea-bordered w-full" rows="3" placeholder="Please tell us why you're cancelling this order (optional)"></textarea>
+      </div>
       <div class="modal-action">
         <button class="btn btn-ghost">Keep Order</button>
         <button id="contractConfirmOk" class="btn btn-error">Yes, Cancel It</button>

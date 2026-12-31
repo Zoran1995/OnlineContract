@@ -102,5 +102,46 @@ namespace OnlineContract.Tests
             Assert.Equal(1, items.GetArrayLength());
             Assert.Equal(2301, items[0].GetProperty("id").GetInt32());
         }
+
+        private async Task<int> SeedContractWithPendingTaskAsync(int ownerId)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var contract = new Contract { InputUserId = ownerId, ContractState = OnlineContract.Helpers.ContractState.Submitted, EntryDate = DateTime.Now, Amount = 100m, IsActive = true, IsDeleted = false, Stamp = 0 };
+            db.Contracts.Add(contract);
+            await db.SaveChangesAsync();
+            db.Tasks.Add(new TaskItem { Subject = "Write-off approval", Comments = "", AssignedToUserId = 124, InitiatedByUserId = 125, Priority = (int)OnlineContract.Helpers.TaskPriority.High, Status = (int)OnlineContract.Helpers.TaskStatus.NotStarted, InputDt = DateTime.UtcNow, ContractId = contract.Id, Stamp = 0 });
+            await db.SaveChangesAsync();
+            return contract.Id;
+        }
+
+        [Fact]
+        public async Task ContractPending_ForAnotherCustomersContract_Returns403()
+        {
+            var contractId = await SeedContractWithPendingTaskAsync(126);
+            var (client, cookie) = await _factory.CreateAuthenticatedClientAsync("testuser", "Password1");
+            if (!string.IsNullOrEmpty(cookie)) client.DefaultRequestHeaders.Add("Cookie", cookie);
+
+            var resp = await client.GetAsync($"/api/tasks/contract-pending?contractId={contractId}");
+
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        }
+
+        [Fact]
+        public async Task ContractPending_ForOwnContract_And_ForStaff_ReturnsPendingInfo()
+        {
+            var contractId = await SeedContractWithPendingTaskAsync(123);
+
+            var (owner, ownerCookie) = await _factory.CreateAuthenticatedClientAsync("testuser", "Password1");
+            if (!string.IsNullOrEmpty(ownerCookie)) owner.DefaultRequestHeaders.Add("Cookie", ownerCookie);
+            var ownerResp = await owner.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/tasks/contract-pending?contractId={contractId}");
+            Assert.True(ownerResp.GetProperty("hasPending").GetBoolean());
+
+            var (worker, workerCookie) = await _factory.CreateAuthenticatedClientAsync("worker", "Password1");
+            if (!string.IsNullOrEmpty(workerCookie)) worker.DefaultRequestHeaders.Add("Cookie", workerCookie);
+            var workerResp = await worker.GetFromJsonAsync<System.Text.Json.JsonElement>($"/api/tasks/contract-pending?contractId={contractId}");
+            Assert.True(workerResp.GetProperty("hasPending").GetBoolean());
+            Assert.Equal(1, workerResp.GetProperty("count").GetInt32());
+        }
     }
 }

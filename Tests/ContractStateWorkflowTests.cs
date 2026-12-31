@@ -69,6 +69,63 @@ public class ContractStateWorkflowTests : IClassFixture<WebAppFactory>
         }
     }
 
+    [Theory]
+    [InlineData(999)]
+    [InlineData(22)] // an item state id, not a contract state
+    public async System.Threading.Tasks.Task Change_State_ToUndefinedState_Returns400_AndKeepsState(int nextStateId)
+    {
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("admin", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", authCookie);
+        var cid = await SeedContractAsync(ContractState.Accepted);
+
+        var post = await client.PostAsJsonAsync($"/api/contracts/{cid}/state", new { nextStateId, comment = "bad" });
+
+        Assert.Equal(HttpStatusCode.BadRequest, post.StatusCode);
+        Assert.Equal(ContractState.Accepted, await StateOfAsync(cid));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Change_State_ToSameState_Returns400()
+    {
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("admin", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", authCookie);
+        var cid = await SeedContractAsync(ContractState.Accepted);
+
+        var post = await client.PostAsJsonAsync($"/api/contracts/{cid}/state", new { nextStateId = (int)ContractState.Accepted, comment = "same" });
+
+        Assert.Equal(HttpStatusCode.BadRequest, post.StatusCode);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Change_State_ToValidState_StillWorks()
+    {
+        var (client, authCookie) = await _factory.CreateAuthenticatedClientAsync("admin", "Password1");
+        if (!string.IsNullOrEmpty(authCookie)) client.DefaultRequestHeaders.Add("Cookie", authCookie);
+        var cid = await SeedContractAsync(ContractState.Accepted);
+
+        var post = await client.PostAsJsonAsync($"/api/contracts/{cid}/state", new { nextStateId = (int)ContractState.InProgress, comment = "go" });
+
+        Assert.Equal(HttpStatusCode.OK, post.StatusCode);
+        Assert.Equal(ContractState.InProgress, await StateOfAsync(cid));
+    }
+
+    private async System.Threading.Tasks.Task<int> SeedContractAsync(ContractState state)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var c = new OnlineContract.Models.Contract { InputUserId = 123, ContractState = state, IsActive = true, IsDeleted = false, Amount = 0m, Stamp = 0, EntryDate = DateTime.Now };
+        db.Contracts.Add(c);
+        await db.SaveChangesAsync();
+        return c.Id;
+    }
+
+    private async System.Threading.Tasks.Task<ContractState> StateOfAsync(int contractId)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        return await db.Contracts.AsNoTracking().Where(c => c.Id == contractId).Select(c => c.ContractState).SingleAsync();
+    }
+
     private sealed class ModalData
     {
         public string? currentStateName { get; set; }

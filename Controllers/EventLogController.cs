@@ -27,6 +27,9 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> Get(int userId, int type, DateTime? from, DateTime? to, int page, int pageSize, string? sortBy, string? sortDir)
         {
+            // The audit log is visible to managers and administrators only (same as the Event Log page).
+            if (!UserContextHelper.IsManagerOrAdmin(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
+            (page, pageSize) = PaginationHelper.Normalize(page, pageSize, maxPageSize: 200);
             try
             {
                 var query = _db.EventLogs.AsNoTracking().Where(e => e.EventLogId > 0);
@@ -97,6 +100,7 @@ namespace OnlineContract.Controllers
         [Authorize]
         public async Task<IActionResult> Export(int userId, int type, DateTime? from, DateTime? to)
         {
+            if (!UserContextHelper.IsManagerOrAdmin(HttpContext)) return StatusCode(StatusCodes.Status403Forbidden);
             try
             {
                 var q =
@@ -106,6 +110,7 @@ namespace OnlineContract.Controllers
                     select new
                     {
                         e.EventLogId,
+                        e.UserId,
                         EventTypeId = e.EventTypeId,
                         TypeName = e.EventTypeId == 2 ? "Information" : e.EventTypeId == 3 ? "Warning" : "Error",
                         e.InputDt,
@@ -114,6 +119,8 @@ namespace OnlineContract.Controllers
                         e.StackTrace
                     };
 
+                // Same filters as the grid, so the export matches what the user is looking at.
+                if (userId > 0) q = q.Where(x => x.UserId == userId);
                 if (type == 0)
                 {
                     q = q.Where(x => x.EventTypeId == 2 || x.EventTypeId == 3 || x.EventTypeId == 4);
