@@ -57,6 +57,9 @@
   let modalEditingVariantId = null;
   let selectedNoteId = null;
   let modalEditingNoteId = null;
+  // What the note popup showed (Subject falls back to the comment when empty) and the stamp it loaded when it was opened for an
+  // existing note; the stamp stays until the popup is reopened, so a refreshed grid cannot let a stale popup overwrite newer changes
+  let modalOpenedWith = { subject: '', comment: '', stamp: 0 };
 
   const state = {
     id: 0,
@@ -210,6 +213,8 @@
   }
 
   function updateVariantToolbar() {
+    // A selected row that is no longer in the grid (e.g. deleted from the menu) is no selection, so no stale ID is acted on
+    if (selectedVariantId != null && !state.variants.some(x => x.id === selectedVariantId)) selectedVariantId = null;
     const hasSel = selectedVariantId != null;
     if (btnDeleteVariant) btnDeleteVariant.disabled = !hasSel;
     if (btnOpenVariant) {
@@ -304,6 +309,8 @@
     const all = state.variants || [];
     const start = (Math.max(1, state.variantsPage) - 1) * state.variantsPageSize;
     const pageItems = all.slice(start, start + state.variantsPageSize);
+    // A selection lasts only while its row is shown, so Open and the three-dot menu never act on a row of another page
+    if (selectedVariantId != null && !pageItems.some(v => v.id === selectedVariantId)) selectedVariantId = null;
 
     if (!pageItems || pageItems.length === 0) {
       const tr = document.createElement('tr');
@@ -315,6 +322,7 @@
       variantsTableBody.appendChild(tr);
       updateVariantsPaginationUI();
       computeTotalAmount();
+      try { updateVariantToolbar(); } catch {}
       return;
     }
 
@@ -567,6 +575,8 @@
           state.notes = items.map(n => ({
             id: safeInt(n.id, 0),
             text: n.text ?? '',
+            subject: n.subject ?? '',
+            comment: n.comment ?? n.text ?? '',
             isMain: !!n.isMain,
             isActive: !!n.isActive,
             inputDt: n.inputDt ?? '',
@@ -599,6 +609,8 @@
       state.notes = items.map(n => ({
         id: safeInt(n.id, 0),
         text: n.text ?? '',
+        subject: n.subject ?? '',
+        comment: n.comment ?? n.text ?? '',
         isMain: !!n.isMain,
         isActive: !!n.isActive,
         inputDt: n.inputDt ?? '',
@@ -630,6 +642,7 @@
       modalEditingNoteId = n.id;
       if (noteSubject) noteSubject.value = n.subject || n.text || '';
       if (noteComment) noteComment.value = n.comment || n.text || '';
+      modalOpenedWith = { subject: (noteSubject?.value || '').trim(), comment: (noteComment?.value || '').trim(), stamp: safeInt(n.stamp, 0) };
       if (noteProductId) noteProductId.value = n.productId ? String(n.productId) : (state.id ? String(state.id) : '');
       if (noteContractId) noteContractId.value = n.contractId ? String(n.contractId) : '';
       if (noteActive) noteActive.checked = !!n.isActive;
@@ -645,12 +658,14 @@
 
     if (modalEditingNoteId != null) {
       const n = state.notes.find(x => x.id === modalEditingNoteId);
-      if (n) {
-        n.subject = subject;
-        n.comment = comment;
-        n.isActive = active;
-        selectedNoteId = n.id;
-      }
+      if (!n) return;
+      if (n.isMain && n.isActive && !active) { try { showToast('warning', 'Main notes cannot be deactivated.'); } catch {} return; }
+      // A saved note is changed in place (this used to post a new, second note)
+      if (!state.isNew && n.id > 0) { updateSavedNote(n, subject, comment, active); return; }
+      n.subject = subject;
+      n.comment = comment;
+      n.isActive = active;
+      selectedNoteId = n.id;
     } else {
       const tmpId = (typeof state.product._tmpNextId === 'number' ? state.product._tmpNextId : -1);
       state.product._tmpNextId = tmpId - 1;
@@ -661,8 +676,8 @@
     renderNotes();
     try { noteModal.close(); } catch {}
 
-    // If product already exists, persist this single change immediately via /api/notes
-    if (!state.isNew) {
+    // If product already exists, persist this new note immediately via /api/notes
+    if (!state.isNew && modalEditingNoteId == null) {
       const payload = { Subject: subject, Comment: comment, ProductId: state.id || null, ContractId: null, IsActive: active };
       (async () => {
         try {
@@ -708,6 +723,40 @@
           try { showToast('error', 'Failed to save the note. Please try again later.'); } catch {}
         }
       })();
+    }
+  }
+
+  // Sends only what the user changed plus the stamp the popup was opened with, so a stale popup cannot overwrite a newer change.
+  // The popup stays open on failure.
+  async function updateSavedNote(n, subject, comment, active) {
+    const noteId = n.id;
+    const wasActive = !!n.isActive;
+    const payload = { IsActive: active, Stamp: modalOpenedWith.stamp };
+    if (subject !== modalOpenedWith.subject) payload.Subject = subject;
+    if (comment !== modalOpenedWith.comment) payload.Comment = comment;
+    try {
+      const res = await fetch(`/api/notes/${encodeURIComponent(noteId)}`, {
+        method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
+      if (res.status === 403) { window.location.href = '/home'; return; }
+      let resJson = null;
+      try { resJson = await res.json(); } catch {}
+      if (!res.ok || !(resJson && resJson.success)) {
+        const msg = (resJson && resJson.message) ? resJson.message : 'Failed to save the note. Please try again later.';
+        try { showToast(res.status === 400 ? 'warning' : 'error', msg); } catch {}
+        await loadNotesOnly();
+        return;
+      }
+      selectedNoteId = noteId;
+      try { noteModal.close(); } catch {}
+      const message = (wasActive && !active) ? 'Note has been deactivated.' : ((!wasActive && active) ? 'Note has been activated.' : 'Note has been successfully updated.');
+      try { showToast('info', message); } catch {}
+      await loadNotesOnly();
+      updateNotesToolbar();
+    } catch {
+      try { showToast('error', 'Failed to save the note. Please try again later.'); } catch {}
     }
   }
 

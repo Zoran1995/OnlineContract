@@ -162,16 +162,20 @@
     });
   }
 
+  // TaskStatus ids (Helpers/GlobalEnums.cs); the status-badge-* classes are defined in processlog.html
   function getStatusBadgeClass(status) {
     switch (status) {
-      case 31: return 'badge-info';      // Started
-      case 34: return 'badge-ghost';     // Cancelled
-      case 35: return 'badge-success';   // Completed
-      case 36: return 'badge-error';     // Failed
-      case 37: return 'badge-success';   // Successful
-      case 38: return 'badge-warning';   // Warning
-      case 39: return 'badge-ghost';     // Nothing Processed
-      default: return 'badge-ghost';
+      case 30: return 'status-badge-neutral';    // Not Started
+      case 31: return 'badge-info';              // Started
+      case 32: return 'status-badge-teal';       // Approved
+      case 33: return 'badge-error';             // Rejected
+      case 34: return 'status-badge-dark';       // Cancelled
+      case 35: return 'badge-success';           // Completed
+      case 36: return 'badge-error';             // Failed
+      case 37: return 'badge-success';           // Successful
+      case 38: return 'badge-warning';           // Warning
+      case 39: return 'status-badge-light-blue'; // Successful Nothing Processed
+      default: return 'status-badge-neutral';    // Unknown
     }
   }
 

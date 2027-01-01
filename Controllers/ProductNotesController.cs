@@ -112,6 +112,10 @@ namespace OnlineContract.Controllers
             await using var tx = await _db.Database.BeginTransactionAsync();
             try
             {
+                // The note changes of one product run one after the other: the product row stays locked until this transaction ends, so
+                // two requests cannot each make a different note main
+                if (!_db.Database.IsSqlite())
+                    await _db.Database.ExecuteSqlInterpolatedAsync($"SELECT product_id FROM dbo.product WITH (UPDLOCK, ROWLOCK) WHERE product_id = {id};");
                 var p = await _db.Products.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
                 if (p == null) return NotFound(new { message = "Product not found. The product may have been removed." });
 
@@ -157,6 +161,11 @@ namespace OnlineContract.Controllers
                     var newIsActive = upd.IsActive.HasValue ? upd.IsActive.Value : existing.IsActive;
                     var newIsDeleted = upd.IsDeleted.HasValue ? upd.IsDeleted.Value : existing.IsDeleted;
                     var newIsMain = (dto.SetMainId.HasValue && dto.SetMainId.Value == upd.Id) ? 1 : (existing.IsMain ? 1 : 0);
+                    if (existing.IsActive && !newIsActive && newIsMain == 1)
+                    {
+                        await tx.RollbackAsync();
+                        return JsonResultHelper.StableJson(_env, new { success = false, message = NotesController.MainNoteCannotBeDeactivatedMessage });
+                    }
                     if (!upd.Stamp.HasValue)
                     {
                         await tx.RollbackAsync();
@@ -211,11 +220,8 @@ namespace OnlineContract.Controllers
                 if (dto.SetMainId.HasValue && dto.SetMainId.Value > 0)
                 {
                     var targetId = dto.SetMainId.Value;
+                    // Every other main note of the product is unset, also one saved above in this request
                     var unsetSql = "UPDATE dbo.note SET is_main = 0, last_modified_by_id = @pUid, last_updated_dt = dbo.GetLocalTime() WHERE product_id = @pPid AND is_deleted = 0 AND is_main = 1 AND note_id != @pTarget";
-                    if (updatedIds != null && updatedIds.Count > 0)
-                    {
-                        unsetSql += " AND note_id NOT IN (" + string.Join(',', updatedIds) + ")";
-                    }
                     var pUidU = new Microsoft.Data.SqlClient.SqlParameter("@pUid", System.Data.SqlDbType.Int) { Value = uid };
                     var pPidU = new Microsoft.Data.SqlClient.SqlParameter("@pPid", System.Data.SqlDbType.Int) { Value = id };
                     var pTargetU = new Microsoft.Data.SqlClient.SqlParameter("@pTarget", System.Data.SqlDbType.Int) { Value = targetId };
@@ -223,7 +229,15 @@ namespace OnlineContract.Controllers
 
                     if (!(updatedIds?.Contains(targetId) ?? false))
                     {
-                        await _db.Database.ExecuteSqlInterpolatedAsync($"UPDATE dbo.note SET is_main = 1, last_modified_by_id = {uid}, last_updated_dt = dbo.GetLocalTime() WHERE note_id = {targetId} AND product_id = {id} AND is_deleted = 0;");
+                        // Only while it is still the active note checked above (same stamp): a note that another user deactivated or changed
+                        // meanwhile does not become main
+                        var madeMain = await _db.Database.ExecuteSqlInterpolatedAsync($"UPDATE dbo.note SET is_main = 1, last_modified_by_id = {uid}, last_updated_dt = dbo.GetLocalTime() WHERE note_id = {targetId} AND product_id = {id} AND is_deleted = 0 AND is_active = 1 AND stamp = {dto.SetMainStamp!.Value};");
+                        if (madeMain == 0)
+                        {
+                            await tx.RollbackAsync();
+                            await LoggerHelper.LogEventAsync(_db, Helpers.EventType.Warning, "Note save conflict - setmain", $"ProductId={id}; NoteId={targetId}", uid);
+                            return JsonResultHelper.StableJson(_env, new { success = false, message = $"Your changes to note {targetId} cannot be saved because another user has changed it. You need to discard your changes and reapply them." });
+                        }
                     }
                 }
                 await tx.CommitAsync();

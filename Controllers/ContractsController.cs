@@ -302,15 +302,10 @@ namespace OnlineContract.Controllers
         {
             if (id <= 0) return JsonResultHelper.StableJson(_env, new { message = "Contract not found. Please verify the contract ID and try again." }, StatusCodes.Status404NotFound);
 
-            var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role)?.Value;
-            int.TryParse(roleClaim, out var roleId);
-            var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
-            int.TryParse(userIdClaim, out var currentUserId);
-            var isCustomer = roleId == (int)UserRole.Customer;
-
             var contractEntity = await _db.Contracts.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
             if (contractEntity == null) return JsonResultHelper.StableJson(_env, new { message = "Contract not found. The contract may have been removed." }, StatusCodes.Status404NotFound);
-            if (isCustomer && (contractEntity.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+            // Staff read every contract, everyone else only their own (not only role 5: an unknown or missing role used to read any)
+            if (!Infrastructure.UserContextHelper.CanAccessContract(HttpContext, contractEntity.InputUserId)) return StatusCode(StatusCodes.Status403Forbidden);
 
             var row = await (
                 from c in _db.Contracts.AsNoTracking()
@@ -378,15 +373,9 @@ namespace OnlineContract.Controllers
         {
             if (id <= 0) return JsonResultHelper.StableJson(_env, new { message = "Contract not found. Please verify the contract ID and try again." }, StatusCodes.Status404NotFound);
 
-            var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role)?.Value;
-            int.TryParse(roleClaim, out var roleId);
-            var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
-            int.TryParse(userIdClaim, out var currentUserId);
-            var isCustomer = roleId == (int)UserRole.Customer;
-
             var contractEntity = await _db.Contracts.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
             if (contractEntity == null) return JsonResultHelper.StableJson(_env, new { message = "Contract not found. The contract may have been removed." }, StatusCodes.Status404NotFound);
-            if (isCustomer && (contractEntity.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!Infrastructure.UserContextHelper.CanAccessContract(HttpContext, contractEntity.InputUserId)) return StatusCode(StatusCodes.Status403Forbidden);
 
             try
             {
@@ -479,15 +468,10 @@ namespace OnlineContract.Controllers
         public async Task<IActionResult> GetStateModalData(int id)
         {
             if (id <= 0) return JsonResultHelper.StableJson(_env, new { message = "Contract not found." }, StatusCodes.Status404NotFound);
-            var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role)?.Value;
-            int.TryParse(roleClaim, out var roleId);
-            var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
-            int.TryParse(userIdClaim, out var currentUserId);
-            var isCustomer = roleId == (int)UserRole.Customer;
 
             var c = await _db.Contracts.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
             if (c == null) return JsonResultHelper.StableJson(_env, new { message = "Contract not found." }, StatusCodes.Status404NotFound);
-            if (isCustomer && (c.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!Infrastructure.UserContextHelper.CanAccessContract(HttpContext, c.InputUserId)) return StatusCode(StatusCodes.Status403Forbidden);
 
             string currentName = c.ContractState.ToString();
             try 
@@ -751,7 +735,8 @@ namespace OnlineContract.Controllers
 
                 var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
                 if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
-                if ((contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+                // A missing or unreadable user ID is 0, which must not match a contract without an owner (NULL or the default 0)
+                if (currentUserId <= 0 || (contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
                 if (contract.ContractState != ContractState.Draft) return StatusCode(StatusCodes.Status409Conflict);
 
                 await using var tx = await _db.Database.BeginTransactionAsync();
@@ -815,7 +800,7 @@ namespace OnlineContract.Controllers
 
                 var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
                 if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
-                if ((contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+                if (currentUserId <= 0 || (contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
                 if (contract.ContractState != ContractState.Draft) return StatusCode(StatusCodes.Status409Conflict);
 
                 try
@@ -888,7 +873,7 @@ namespace OnlineContract.Controllers
 
                 var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
                 if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
-                if ((contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+                if (currentUserId <= 0 || (contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
                 if (contract.ContractState != ContractState.Draft) return StatusCode(StatusCodes.Status409Conflict);
                 if (contract.Stamp != dto.ContractStamp) return StatusCode(StatusCodes.Status409Conflict);
 
@@ -956,7 +941,7 @@ namespace OnlineContract.Controllers
 
                 var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
                 if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
-                if ((contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+                if (currentUserId <= 0 || (contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
                 if (contract.ContractState != ContractState.Draft) return StatusCode(StatusCodes.Status409Conflict);
 
                 var sumAmount = await _db.ContractDets.AsNoTracking()
@@ -1107,7 +1092,7 @@ namespace OnlineContract.Controllers
 
                 var contract = await _db.Contracts.FirstOrDefaultAsync(c => c.Id == id && !c.IsDeleted);
                 if (contract == null) return StatusCode(StatusCodes.Status404NotFound);
-                if ((contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
+                if (currentUserId <= 0 || (contract.InputUserId ?? 0) != currentUserId) return StatusCode(StatusCodes.Status403Forbidden);
 
                 // Only allow cancellation for certain states
                 var cancellableStates = new[] { ContractState.Draft, ContractState.Submitted, ContractState.InProgress, ContractState.Completed };

@@ -65,5 +65,7 @@ namespace OnlineContract.Dtos
         public int? ProductId { get; set; }
         public bool? IsActive { get; set; }
         public bool? IsMain { get; set; }
+        // Update only: when sent, the note is changed only if nobody else changed it since (optimistic concurrency)
+        public int? Stamp { get; set; }
     }
 }
