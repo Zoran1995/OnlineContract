@@ -8,7 +8,9 @@
   let selectedId = null;
   let sortBy = 'entryDate';
   let sortDir = 'desc';
-  let hasSearched = false; // Track if user has clicked Search
+  let hasSearched = false; // False until the first search (on page open) and again after Clear
+  // Number of the latest search; the response of an older one (e.g. the initial search) must not overwrite newer results
+  let searchSeq = 0;
 
   const filterProcess = document.getElementById('filterProcess');
   const filterStatus = document.getElementById('filterStatus');
@@ -53,6 +55,7 @@
   }
 
   async function search() {
+    let seq = 0;
     try {
       // Validate date range similar to Contracts/EventLog pages
       const dateFromVal = (filterDateFrom.value || '').trim();
@@ -63,6 +66,7 @@
         if (isNaN(from.getTime()) || isNaN(to.getTime())) { try { showToast('error', 'Invalid date format'); } catch {} return; }
         if (from > to) { try { showToast('warning', 'The start date must be before the end date. Please adjust the date range and try again.'); } catch {} return; }
       }
+      seq = ++searchSeq;
       showLoading();
       hasSearched = true;
       selectedId = null;
@@ -86,18 +90,21 @@
         credentials: 'include', 
         headers: { 'Accept': 'application/json' }
       });
+      if (seq !== searchSeq) return;
       if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      if (seq !== searchSeq) return;
       items = Array.isArray(data.items) ? data.items : [];
       totalPages = Number(data.totalPages || 0);
       totalCount = Number(data.totalCount || items.length);
       renderRows();
       renderPager();
     } catch (err) {
+      if (seq !== searchSeq) return;
       console.error('Search failed:', err);
       try { showToast('error', 'Search failed'); } catch {}
-    } finally { hideLoading(); }
+    } finally { if (seq === searchSeq) hideLoading(); }
   }
 
   function renderRows() {
@@ -141,14 +148,13 @@
       // Mark as active if selected
       if (selectedId && it.id === selectedId) tr.classList.add('active');
       
-      const statusTextSafe = (function(){
-        try { const s = ensureStatusText(it); return (s && s.trim()) ? s : 'Unknown'; } catch { return 'Unknown'; }
-      })();
+      // The label comes from the TaskStatus lookup on the server; a missing one is shown as "Unknown"
+      const statusText = String(it.statusText ?? '').trim() || 'Unknown';
       tr.innerHTML = `
         <td>${it.id}</td>
         <td>${escapeHtml(it.process || '')}</td>
         <td>${escapeHtml(it.description || '')}</td>
-        <td><span class="badge ${getStatusBadgeClass(Number(it.status))}">${escapeHtml(statusTextSafe)}</span></td>
+        <td><span class="badge ${getStatusBadgeClass(Number(it.status))}">${escapeHtml(statusText)}</span></td>
         <td>${escapeHtml(it.initiatedBy || '')}</td>
         <td>${it.entryDate || ''}</td>
       `;
@@ -166,25 +172,6 @@
       case 38: return 'badge-warning';   // Warning
       case 39: return 'badge-ghost';     // Nothing Processed
       default: return 'badge-ghost';
-    }
-  }
-
-  // Ensure status text is not empty; fallback to mapped text if server sent empty
-  function ensureStatusText(it) {
-    const txt = String(it.statusText || '').trim();
-    if (txt) return txt;
-    switch (Number(it.status)) {
-      case 30: return 'Not Started';
-      case 31: return 'Started';
-      case 32: return 'Approved';
-      case 33: return 'Rejected';
-      case 34: return 'Cancelled';
-      case 35: return 'Completed';
-      case 36: return 'Failed';
-      case 37: return 'Successful';
-      case 38: return 'Warning';
-      case 39: return 'Successful Nothing Processed';
-      default: return 'Unknown';
     }
   }
 
@@ -270,6 +257,9 @@
   btnSearch.addEventListener('click', () => { page = 1; search(); });
   
   btnClear.addEventListener('click', () => {
+    // A search still running must not fill the cleared grid
+    searchSeq++;
+    hideLoading();
     filterProcess.value = '';
     filterStatus.value = '';
     setDefaultDates();
@@ -318,23 +308,18 @@
     });
   });
 
-  // Allow Enter key to trigger search in filter inputs
-  [filterProcess, filterDateFrom, filterDateTo].forEach(el => {
-    if (el) {
-      el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { page = 1; search(); }
-      });
-    }
-  });
+  // Enter in any filter (text, status or dates) runs the same search as the Search button
+  window.bindEnterToSearch?.(document.getElementById('processLogFilters'), btnSearch);
 
   filterStatus.addEventListener('change', () => { 
     // Don't auto-search on status change, wait for Search click
   });
 
-  // Initialize - grid is empty until search is clicked
+  // Initialize, then show the entries for the default filters (today) right away, like clicking Search
   setDefaultDates();
   updateSortIndicators();
   updateCancelState();
   renderRows();
   renderPager();
+  search();
 })();

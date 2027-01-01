@@ -268,14 +268,8 @@
       try{ dlg.showModal(); }catch{ dlg.classList.remove('hidden'); }
     });
 
-    // Trigger search when Enter is pressed in any filter input (behaves like clicking Search)
-    [fltContract, fltProduct].forEach(inp => {
-      try {
-        inp?.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Enter') { ev.preventDefault(); performSearch(true); }
-        });
-      } catch {}
-    });
+    // Enter in any filter runs the same search as the Search button
+    window.bindEnterToSearch?.(document.getElementById('notesFilters'), btnSearch);
 
     // Add note save
     const addSave = document.getElementById('addNoteSave');

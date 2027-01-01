@@ -265,12 +265,8 @@
     btnSearch.addEventListener('click', (e) => { e.preventDefault(); page = 1; search(); });
     btnClean.addEventListener('click', (e) => { e.preventDefault(); filterTaskId.value=''; if(filterContractId) filterContractId.value=''; filterPriority.value=''; filterStatus.value=''; items=[]; selectedId=null; page=1; totalPages=0; totalCount=0; renderRows(); renderPager(); updateActions(); });
 
-    // Enter key triggers search on filter inputs
-    [filterTaskId, filterContractId, filterPriority, filterStatus].forEach(el => {
-      el?.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); page = 1; search(); }
-      });
-    });
+    // Enter in any filter runs the same search as the Search button
+    window.bindEnterToSearch?.(document.getElementById('tasksFilters'), btnSearch);
 
     // Open modal
     btnOpen.addEventListener('click', (e) => { e.preventDefault(); openModal(); });

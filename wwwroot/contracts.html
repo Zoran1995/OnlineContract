@@ -29,10 +29,29 @@
         #contractsFilters .select.select-sm { height: 36px; }
         #contractsFilters .input.input-sm  { height: 36px; } /* NEW */
 
-        /* Compact widths (on larger screens) */
-        #ddlState { width: 11rem; }   /* ~176px */
-        #txtName  { width: 16rem; }   /* ~256px */
-        #dtFrom, #dtTo { width: 10rem; } /* ~160px */
+        /* Filter layout: the six cells (five filters, then Search/Clear) only fit in one row with the compact widths from 1280px.
+           Below that every control fills its cell, so none can overlap the next cell. */
+        @media (min-width: 1280px) {
+            /* One row: five equal filter columns and a column as wide as the Search and Clear buttons */
+            #contractsFilters .grid { grid-template-columns: repeat(5, minmax(0, 1fr)) max-content; }
+            #contractsFilters .grid > div { grid-column: auto; }
+            /* Compact widths */
+            #txtContractId { width: 8rem; } /* ~128px */
+            #ddlState { width: 11rem; }   /* ~176px */
+            #txtName  { width: 100%; }    /* as wide as its cell (16rem before Contract ID took a column) */
+            #dtFrom, #dtTo { width: 10rem; } /* ~160px */
+        }
+        @media (max-width: 1279.98px) {
+            #contractsFilters .input, #contractsFilters .select { width: 100%; }
+        }
+        /* 768-1279px: two rows of three cells (Contract ID, State, Customer / From Date, To Date, Search and Clear) */
+        @media (min-width: 768px) and (max-width: 1279.98px) {
+            #contractsFilters .grid > div { grid-column: span 4 / span 4; }
+        }
+        /* Below 640px each filter gets its own row (the two dates do not fit side by side) */
+        @media (max-width: 639.98px) {
+            #contractsFilters .grid > div { grid-column: span 12 / span 12; }
+        }
     </style>
 </head>
 
@@ -86,6 +105,13 @@
         <section id="contractsFilters" class="mod-filters">
             <!-- CHANGED: items-center -> items-end -->
             <div class="grid grid-cols-12 gap-x-2 gap-y-1 items-end"> <!-- NEW -->
+                <!-- Contract ID (exact match) -->
+                <div class="col-span-12 md:col-span-2">
+                    <input id="txtContractId" type="text" inputmode="numeric" autocomplete="off"
+                           class="input input-sm input-bordered w-full md:w-auto"
+                           placeholder="Contract ID" aria-label="Contract ID" />
+                </div>
+
                 <!-- All states -->
                 <div class="col-span-12 md:col-span-2">
                     <select id="ddlState" class="select select-sm select-bordered w-full md:w-auto">
@@ -106,7 +132,7 @@
                 </div>
 
                 <!-- Customer full name -->
-                <div class="col-span-12 md:col-span-3">
+                <div class="col-span-12 md:col-span-2">
                     <input id="txtName" class="input input-sm input-bordered w-full md:w-auto"
                            placeholder="Customer full name" />
                 </div>
@@ -124,7 +150,7 @@
                 </div>
 
                 <!-- Actions (right) -->
-                <div class="col-span-12 md:col-span-3 flex gap-2 justify-start md:justify-end self-end">
+                <div class="col-span-12 md:col-span-2 flex flex-wrap gap-2 justify-start md:justify-end self-end">
                     <!-- ONLY CHANGE: added icons to Search/Clear -->
                     <button id="btnSearch" class="btn btn-sm btn-primary">
                         <span class="material-icons mr-1 align-middle" aria-hidden="true">search</span>

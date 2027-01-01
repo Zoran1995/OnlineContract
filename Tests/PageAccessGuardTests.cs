@@ -87,6 +87,8 @@ public class PageAccessGuardTests : IClassFixture<WebAppFactory>
     [InlineData("/changestore")]
     [InlineData("/processlog")]
     [InlineData("/contractshistory")]
+    [InlineData("/approvalrules")]
+    [InlineData("/processes")]
     public async Task Worker_CannotOpenManagerOrCustomerPages(string path)
     {
         var client = await ClientAs("worker");
@@ -98,7 +100,7 @@ public class PageAccessGuardTests : IClassFixture<WebAppFactory>
     [Theory]
     [InlineData("worker", "/contracts")]
     [InlineData("worker", "/notes.html")]
-    [InlineData("worker", "/approvalrules")]
+    [InlineData("admin", "/approvalrules")]
     [InlineData("admin", "/users")]
     [InlineData("admin", "/eventlog")]
     [InlineData("admin", "/processlog.html")]

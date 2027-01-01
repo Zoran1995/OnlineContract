@@ -29,7 +29,8 @@ namespace OnlineContract.Controllers
             _processRunner = processRunner;
         }
 
-        private bool CanManageProducts() => Infrastructure.UserContextHelper.CanManageProducts(HttpContext);
+        // Approval Rules and Processes are restricted to Managers and Administrators (not Workers or Customers)
+        private bool IsManagerOrAdmin() => Infrastructure.UserContextHelper.IsManagerOrAdmin(HttpContext);
         private int CurrentUserId() => Infrastructure.UserContextHelper.GetCurrentUserId(HttpContext);
 
         [HttpGet]
@@ -37,7 +38,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var pageIndex = page < 1 ? 1 : page;
                 var size = pageSize <= 0 ? 10 : (pageSize > 200 ? 200 : pageSize);
                 var baseQuery = _db.SchedulerProcesses.AsNoTracking().Where(p => !p.IsDeleted);
@@ -75,7 +76,7 @@ namespace OnlineContract.Controllers
         [HttpPost("{id}/activate")]
         public async Task<IActionResult> Activate(int id, CancellationToken ct)
         {
-            if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
 
             try
             {
@@ -106,7 +107,7 @@ namespace OnlineContract.Controllers
         [HttpPost("{id}/deactivate")]
         public async Task<IActionResult> Deactivate(int id, CancellationToken ct)
         {
-            if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
 
             try
             {
@@ -137,7 +138,7 @@ namespace OnlineContract.Controllers
         [HttpDelete("{id}")]
         public async Task<IActionResult> Delete(int id, CancellationToken ct)
         {
-            if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
 
             try
             {
@@ -168,7 +169,7 @@ namespace OnlineContract.Controllers
         [HttpPost("{id}/run")]
         public async Task<IActionResult> Run(int id, CancellationToken ct)
         {
-            if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
 
             try
             {
@@ -324,7 +325,7 @@ namespace OnlineContract.Controllers
         [HttpPost("{id}/cancel")]
         public async Task<IActionResult> Cancel(int id, CancellationToken ct)
         {
-            if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+            if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
 
             try
             {

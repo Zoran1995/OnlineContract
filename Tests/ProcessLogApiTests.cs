@@ -398,5 +398,89 @@ namespace OnlineContract.Tests
             }
             Assert.True(found, "Task 9701 not found in results");
         }
+
+        private static readonly (int Id, string Value)[] TaskStatusLookups =
+        {
+            (30, "Not Started"), (31, "Started"), (32, "Approved"), (33, "Rejected"), (34, "Cancelled"),
+            (35, "Completed"), (36, "Failed"), (37, "Successful"), (38, "Warning"), (39, "Successful Nothing Processed")
+        };
+
+        private async Task<List<System.Text.Json.JsonElement>> GetProcessLogAsync(DateTime day, string extra = "")
+        {
+            var (client, cookie) = await _factory.CreateAuthenticatedClientAsync("admin", "Password1");
+            await EnsureAuthCookieAsync(client, cookie ?? "");
+            var resp = await client.GetAsync($"/api/processlog?dateFrom={day:yyyy-MM-dd}&dateTo={day:yyyy-MM-dd}&page=1&pageSize=50{extra}");
+            Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+            var data = await resp.Content.ReadFromJsonAsync<System.Text.Json.JsonElement>();
+            return data.GetProperty("items").EnumerateArray().ToList();
+        }
+
+        [Fact]
+        public async Task Get_StatusText_ComesFromTheTaskStatusLookup_ForEveryStatus()
+        {
+            // Bug 2: the Status column. dbo.task.status holds a TaskStatus lookup_set_id; its text comes from lookup_set
+            var day = new DateTime(2024, 5, 6);
+            var statuses = new[] { 31, 34, 36, 37, 38, 39 };
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                foreach (var (id, value) in TaskStatusLookups)
+                    if (!db.LookupSets.Any(l => l.LookupSetId == id)) db.LookupSets.Add(new LookupSet { LookupSetId = id, SetName = "TaskStatus", Value = value });
+                for (var i = 0; i < statuses.Length; i++)
+                {
+                    db.Tasks.Add(new TaskItem
+                    {
+                        Subject = i % 2 == 0 ? "EOM Report Generation" : "Draft Contract Purge",
+                        Comments = "Status test",
+                        AssignedToUserId = 2,
+                        InitiatedByUserId = 2,
+                        Priority = (int)OnlineContract.Helpers.TaskPriority.Low,
+                        Status = statuses[i],
+                        InputDt = day.AddHours(i + 1),
+                        Stamp = 0
+                    });
+                }
+                db.SaveChanges();
+            }
+
+            var items = await GetProcessLogAsync(day);
+
+            Assert.Equal(statuses.OrderBy(s => s), items.Select(i => i.GetProperty("status").GetInt32()).OrderBy(s => s));
+            using var check = _factory.Services.CreateScope();
+            var lookups = check.ServiceProvider.GetRequiredService<AppDbContext>().LookupSets
+                .Where(l => l.SetName == "TaskStatus").ToDictionary(l => l.LookupSetId, l => l.Value);
+            foreach (var item in items)
+            {
+                var status = item.GetProperty("status").GetInt32();
+                Assert.Equal(lookups[status], item.GetProperty("statusText").GetString());
+            }
+        }
+
+        [Fact]
+        public async Task Get_StatusWithoutALookupValue_IsShownAsUnknown()
+        {
+            var day = new DateTime(2024, 5, 7);
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                db.Tasks.Add(new TaskItem
+                {
+                    Subject = "Draft Contract Purge",
+                    Comments = "Status without lookup",
+                    AssignedToUserId = 2,
+                    InitiatedByUserId = 2,
+                    Priority = (int)OnlineContract.Helpers.TaskPriority.Low,
+                    Status = 990,
+                    InputDt = day.AddHours(1),
+                    Stamp = 0
+                });
+                db.SaveChanges();
+            }
+
+            var item = Assert.Single(await GetProcessLogAsync(day));
+
+            Assert.Equal(990, item.GetProperty("status").GetInt32());
+            Assert.Equal("Unknown", item.GetProperty("statusText").GetString());
+        }
     }
 }

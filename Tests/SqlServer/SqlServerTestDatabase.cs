@@ -1,9 +1,11 @@
+using System.Net.Http.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using OnlineContract.Data;
 using Xunit;
 
@@ -17,6 +19,15 @@ namespace OnlineContract.Tests.SqlServer;
 public sealed class SqlServerFactAttribute : FactAttribute
 {
     public SqlServerFactAttribute()
+    {
+        if (!SqlServerTestDatabase.IsRequired && !SqlServerTestDatabase.IsAvailable) Skip = SqlServerTestDatabase.UnavailableReason;
+    }
+}
+
+/// <summary>A [Theory] with the same rule as <see cref="SqlServerFactAttribute"/>.</summary>
+public sealed class SqlServerTheoryAttribute : TheoryAttribute
+{
+    public SqlServerTheoryAttribute()
     {
         if (!SqlServerTestDatabase.IsRequired && !SqlServerTestDatabase.IsAvailable) Skip = SqlServerTestDatabase.UnavailableReason;
     }
@@ -186,6 +197,38 @@ public sealed class SqlServerTestDatabase : IAsyncLifetime
 
     public AppDbContext CreateDbContext() =>
         new(new DbContextOptionsBuilder<AppDbContext>().UseSqlServer(ConnectionString).Options);
+
+    /// <summary>Adds an active user with the test password; returns its id and its unique code.</summary>
+    public async Task<(int Id, string Code)> CreateUserAsync(int roleId, string firstName = "Test", string lastName = "User", string codePrefix = "it")
+    {
+        var code = codePrefix + Guid.NewGuid().ToString("N")[..12];
+        var id = await ScalarAsync<int>(@"
+            INSERT dbo.ax_user (first_name, last_name, code, password, is_active, is_deleted, email, stamp, phone_number,
+                                is_group, owner_id, created_dt, password_dt, city, street_address, postal_code, role_id,
+                                input_user_id, is_temp_password)
+            OUTPUT INSERTED.ax_user_id
+            VALUES (@first, @last, @code, @password, 1, 0, @email, 0, N'+381611111111',
+                    0, 0, GETDATE(), GETDATE(), N'Belgrade', N'Test street 1', N'11000', @role, 0, 0);",
+            ("@first", firstName), ("@last", lastName), ("@code", code), ("@password", TestPasswordHash.Value),
+            ("@email", code + "@example.com"), ("@role", roleId));
+        return (id, code);
+    }
+
+    // Hashing is deliberately slow; one hash (with its salt) serves every test user
+    private static readonly Lazy<string> TestPasswordHash = new(() => OnlineContract.Helpers.PasswordHelper.HashPassword(TestUsers.Password));
+
+    /// <summary>Signs in through /api/login and returns a client that sends the auth cookie.</summary>
+    public static async Task<HttpClient> LoginAsync(WebApplicationFactory<OnlineContract.Controllers.Program> factory, string code)
+    {
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        var login = await client.PostAsJsonAsync("/api/login", new { Code = code, Password = TestUsers.Password });
+        login.EnsureSuccessStatusCode();
+        var cookie = login.Headers.GetValues("Set-Cookie")
+            .Select(c => c.Split(';')[0].Trim())
+            .First(c => c.StartsWith(".OnlineContract.Auth=", StringComparison.Ordinal));
+        client.DefaultRequestHeaders.Add("Cookie", cookie);
+        return client;
+    }
 }
 
 /// <summary>
@@ -194,11 +237,14 @@ public sealed class SqlServerTestDatabase : IAsyncLifetime
 public sealed class SqlServerWebAppFactory : WebApplicationFactory<OnlineContract.Controllers.Program>
 {
     private readonly string _connectionString;
+    private readonly Action<string>? _commandLog;
     private readonly string _productImagesPath = Path.Combine(Path.GetTempPath(), "oc-tests-product-images-" + Guid.NewGuid().ToString("N"));
 
-    public SqlServerWebAppFactory(string connectionString)
+    /// <param name="commandLog">Receives the SQL commands that EF Core executes (parameter values are not logged).</param>
+    public SqlServerWebAppFactory(string connectionString, Action<string>? commandLog = null)
     {
         _connectionString = connectionString;
+        _commandLog = commandLog;
     }
 
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
@@ -218,7 +264,12 @@ public sealed class SqlServerWebAppFactory : WebApplicationFactory<OnlineContrac
                  d.ServiceType.GetGenericTypeDefinition().Name.StartsWith("IDbContextOptionsConfiguration", StringComparison.Ordinal) &&
                  d.ServiceType.GenericTypeArguments[0] == typeof(AppDbContext))).ToList();
             foreach (var descriptor in existing) services.Remove(descriptor);
-            services.AddDbContext<AppDbContext>(options => options.UseSqlServer(_connectionString));
+            services.AddDbContext<AppDbContext>(options =>
+            {
+                options.UseSqlServer(_connectionString);
+                if (_commandLog != null)
+                    options.LogTo(_commandLog, new[] { DbLoggerCategory.Database.Command.Name }, LogLevel.Information);
+            });
         });
     }
 
