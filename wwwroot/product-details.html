@@ -100,8 +100,10 @@
             <button id="btnAddVariant" class="btn btn-sm btn-outline">
               <span class="material-icons mr-2">add</span> Add Inventory
             </button>
-            <div id="variantsMenu" class="dropdown">
-              <button id="variantsMenuButton" tabindex="0" class="btn btn-sm btn-ghost"> 
+            <!-- dropdown-end keeps the menu under the right-aligned button. The button has no tabindex: daisyUI sets
+                 pointer-events:none on a focused [tabindex] first child, so the click never reached the button. -->
+            <div id="variantsMenu" class="dropdown dropdown-end">
+              <button id="variantsMenuButton" class="btn btn-sm btn-ghost" aria-haspopup="menu" aria-expanded="false">
                 <span class="material-icons">more_vert</span>
               </button>
               <ul id="variantsMenuContent" tabindex="0" class="dropdown-content menu p-2 shadow bg-base-100 rounded-box w-52 hidden">

@@ -11,6 +11,10 @@ namespace OnlineContract.Controllers
     [Route("api/notes")]
     public class NotesController : ControllerBase
     {
+        public const string MainNoteCannotBeDeactivatedMessage = "Main notes cannot be deactivated.";
+        public const string NoteOwnerCannotChangeMessage = "The Contract Id and Product Id of a saved note cannot be changed.";
+        public const string UseSetMainMessage = "Use Set as main to make a note the main note of its product.";
+
         private readonly AppDbContext _db;
         private readonly IHostEnvironment _env;
 
@@ -288,6 +292,13 @@ namespace OnlineContract.Controllers
                 int? newContractId = dto.ContractId.HasValue ? ((dto.ContractId.Value > 0) ? dto.ContractId : null) : n.ContractId;
                 int? newProductId = dto.ProductId.HasValue ? ((dto.ProductId.Value > 0) ? dto.ProductId : null) : n.ProductId;
 
+                // A note keeps the one contract or product it was created for (Create takes exactly one, and the pages show the owner of a
+                // saved note read-only): an update may neither move it, give it a second owner nor take its owner away
+                if (newContractId != n.ContractId || newProductId != n.ProductId)
+                {
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = NoteOwnerCannotChangeMessage }, StatusCodes.Status400BadRequest);
+                }
+
                 var now = DateTime.Now;
 
                 if (newContractId.HasValue)
@@ -312,10 +323,32 @@ namespace OnlineContract.Controllers
                     {
                         return JsonResultHelper.StableJson(_env, new { success = false, message = "A note can be marked as 'Main' only when it is linked to a product. Please set Product Id first." }, StatusCodes.Status400BadRequest);
                     }
+                    // Set as main (SetMainId) makes a note main and unsets the previous main note together; this endpoint changes only
+                    // this note, so it would leave two main notes
+                    if (dto.IsMain.Value && !n.IsMain)
+                    {
+                        return JsonResultHelper.StableJson(_env, new { success = false, message = UseSetMainMessage }, StatusCodes.Status400BadRequest);
+                    }
                 }
                 else
                 {
                     mainVal = n.IsMain ? 1 : 0;
+                }
+
+                // The main note of a product stays active (also when the same request would make the note main)
+                var isProductNote = n.ProductId.HasValue || newProductId.HasValue;
+                var deactivates = n.IsActive && !newIsActive;
+                if (deactivates && isProductNote && (n.IsMain || mainVal == 1))
+                {
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = MainNoteCannotBeDeactivatedMessage }, StatusCodes.Status400BadRequest);
+                }
+
+                var staleMessage = $"Your changes to note {id} cannot be saved because another user has changed it. You need to discard your changes and reapply them.";
+                // A product note is deactivated only with the stamp it was loaded with, which the UPDATE below also compares
+                if (dto.Stamp.HasValue ? dto.Stamp.Value != n.Stamp : deactivates && isProductNote)
+                {
+                    await LoggerHelper.LogEventAsync(_db, Helpers.EventType.Warning, dto.Stamp.HasValue ? "Note save conflict - stamp mismatch" : "Note save conflict - missing stamp", $"NoteId={id}", uid);
+                    return JsonResultHelper.StableJson(_env, new { success = false, message = staleMessage });
                 }
 
                 if (_db.Database.IsSqlite())
@@ -333,7 +366,8 @@ namespace OnlineContract.Controllers
                 }
                 else
                 {
-                    var updSql = $@"UPDATE dbo.note SET comment = @pComment, subject = @pSubject, contract_id = @pContract, product_id = @pProduct, is_main = @pMain, is_active = @pIsActive, last_modified_by_id = @pUid, last_updated_dt = @pNow WHERE note_id = @pNid;";
+                    var updSql = $@"UPDATE dbo.note SET comment = @pComment, subject = @pSubject, contract_id = @pContract, product_id = @pProduct, is_main = @pMain, is_active = @pIsActive, last_modified_by_id = @pUid, last_updated_dt = @pNow WHERE note_id = @pNid"
+                        + (dto.Stamp.HasValue ? " AND stamp = @pStamp;" : ";");
                     var pComment = new Microsoft.Data.SqlClient.SqlParameter("@pComment", System.Data.SqlDbType.NVarChar, -1) { Value = (object)(newComment ?? string.Empty) };
                     var pSubject = new Microsoft.Data.SqlClient.SqlParameter("@pSubject", System.Data.SqlDbType.NVarChar, FieldLimits.NoteSubject) { Value = (object)(newSubject ?? string.Empty) };
                     var pContract = new Microsoft.Data.SqlClient.SqlParameter("@pContract", System.Data.SqlDbType.Int) { Value = (object?)newContractId ?? DBNull.Value };
@@ -343,9 +377,11 @@ namespace OnlineContract.Controllers
                     var pIsActive = new Microsoft.Data.SqlClient.SqlParameter("@pIsActive", System.Data.SqlDbType.Bit) { Value = newIsActive };
                     var pMain = new Microsoft.Data.SqlClient.SqlParameter("@pMain", System.Data.SqlDbType.Int) { Value = mainVal };
                     var pNid = new Microsoft.Data.SqlClient.SqlParameter("@pNid", System.Data.SqlDbType.Int) { Value = id };
-                    var affected = await _db.Database.ExecuteSqlRawAsync(updSql, pComment, pSubject, pContract, pProduct, pMain, pIsActive, pUid, pNow, pNid);
+                    var pStamp = new Microsoft.Data.SqlClient.SqlParameter("@pStamp", System.Data.SqlDbType.Int) { Value = dto.Stamp ?? 0 };
+                    var affected = await _db.Database.ExecuteSqlRawAsync(updSql, pComment, pSubject, pContract, pProduct, pMain, pIsActive, pUid, pNow, pNid, pStamp);
                     if (affected == 0)
                     {
+                        if (dto.Stamp.HasValue) return JsonResultHelper.StableJson(_env, new { success = false, message = staleMessage });
                         return JsonResultHelper.StableJson(_env, new { success = false, message = "The note could not be updated (it may have been changed by another user)." });
                     }
                 }

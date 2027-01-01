@@ -363,7 +363,8 @@
         const meta = await fetchNoteMeta(selectedId);
         if (!meta) { try { showToast('error','Failed to retrieve note info.'); } catch {} return; }
         const newActive = !meta.isActive;
-        const res = await fetch(`${apiBase}/${selectedId}`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify({ IsActive: newActive }) });
+        if (!newActive && meta.isMain && Number(meta.productId) > 0) { try { showToast('warning', 'Main notes cannot be deactivated.'); } catch {} return; }
+        const res = await fetch(`${apiBase}/${selectedId}`, { method: 'PUT', credentials: 'include', headers: {'Content-Type':'application/json','Accept':'application/json'}, body: JSON.stringify({ IsActive: newActive, Stamp: meta.stamp }) });
         const outcome = await readOutcome(res);
         if (outcome.ok) {
           try { showToast('info', newActive ? 'Note has been activated.' : 'Note has been deactivated.'); } catch {}

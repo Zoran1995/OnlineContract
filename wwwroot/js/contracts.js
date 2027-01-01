@@ -9,6 +9,8 @@
   let selectedId = null;
   let items = [];
   let sortBy = '', sortDir = '';
+  // Number of the latest search; the response of an older one (e.g. a slow search without a Contract ID) must not replace newer results
+  let searchSeq = 0;
 
   const txtContractId = document.getElementById("txtContractId");
   const ddlState = document.getElementById("ddlState");
@@ -122,6 +124,9 @@
   }
 
   async function load() {
+    // Every search attempt takes the next number before it is checked: one refused below (invalid Contract ID or dates) also
+    // supersedes an older search that is still running, whose rows would not match the filters shown
+    const seq = ++searchSeq;
     try {
       if (!readContractId().valid) {
         try { showToast('warning', CONTRACT_ID_INVALID); } catch {}
@@ -151,10 +156,12 @@
         credentials: "include",
         headers: { "Accept": "application/json" }
       });
+      if (seq !== searchSeq) return;
       if (res.status === 401) { window.location.href = '/login?mode=login'; return; }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
       const data = await res.json();
+      if (seq !== searchSeq) return;
       items = Array.isArray(data.items) ? data.items : [];
       totalCount = Number(data.totalCount ?? items.length);
       {
@@ -168,11 +175,12 @@
       updateExportState();
       updateRefundState();
     } catch (err) {
+      if (seq !== searchSeq) return;
       try { showToast('error', 'Failed to load contracts'); } catch {}
       setEmptyState(true);
       updateExportState();
     } finally {
-      hideLoading();
+      if (seq === searchSeq) hideLoading();
     }
   }
 

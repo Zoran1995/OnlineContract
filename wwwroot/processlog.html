@@ -11,29 +11,14 @@
   <link rel="stylesheet" href="/css/app-modern.css" />
   <link href="/dist/output.css" rel="stylesheet">
   <style>
-    /* Compact filters + buttons (match Tasks/Notes/Contracts) */
-    #processLogFilters .select.select-sm,
-    #processLogFilters .input.input-sm {
-      height: 32px;
-      padding: 4px 10px;
-      font-size: 14px;
-      line-height: 1.2;
-    }
-    #processLogFilters select {
-      -webkit-appearance: none;
-      appearance: none;
-      padding-top: 4px;
-      padding-bottom: 4px;
-    }
-    #processLogFilters .btn.btn-sm {
-      height: 32px;
-      min-height: 32px;
-      line-height: 1.2;
-      padding-left: 10px;
-      padding-right: 10px;
-    }
     /* Status badges stay on one line (a long status such as "Successful Nothing Processed" wrapped out of the pill) */
     #grid .badge { white-space: nowrap; }
+    /* Status colors that no daisyUI badge variant of the loaded stylesheets provides (getStatusBadgeClass in processlog.js).
+       Scoped to the grid, so the bell and cart count badges keep their own colors. */
+    #grid .badge.status-badge-neutral { background-color: #e5e7eb; border-color: var(--ink-300); color: var(--ink-900); }
+    #grid .badge.status-badge-dark { background-color: var(--ink-700); border-color: transparent; color: var(--paper); }
+    #grid .badge.status-badge-teal { background-color: #2dd4bf; border-color: transparent; color: var(--ink-900); }
+    #grid .badge.status-badge-light-blue { background-color: #bae6fd; border-color: #7dd3fc; color: var(--ink-900); }
   </style>
 </head>
 <body class="bg-base-200 text-base-content">
@@ -58,14 +43,14 @@
 
     <!-- Filters -->
     <div id="processLogFilters" class="mod-filters">
-      <div class="flex flex-wrap items-end gap-3">
-        <div class="w-48">
-          <label class="label py-0"><span class="label-text text-xs">Process Name</span></label>
-          <input id="filterProcess" type="text" class="input input-sm input-bordered w-full" placeholder="e.g. EOM Report" />
+      <div class="mod-filters-grid mod-filters-cols-4">
+        <div class="mod-filter">
+          <label for="filterProcess" class="mod-filter-label">Process Name</label>
+          <input id="filterProcess" type="text" class="input input-sm input-bordered" placeholder="e.g. EOM Report" />
         </div>
-        <div class="w-36">
-          <label class="label py-0"><span class="label-text text-xs">Status</span></label>
-          <select id="filterStatus" class="select select-sm select-bordered w-full">
+        <div class="mod-filter">
+          <label for="filterStatus" class="mod-filter-label">Status</label>
+          <select id="filterStatus" class="select select-sm select-bordered">
             <option value="">-- Any --</option>
             <option value="31">Started</option>
             <option value="34">Cancelled</option>
@@ -76,23 +61,23 @@
             <option value="39">Successful Nothing Processed</option>
           </select>
         </div>
-        <div class="w-40">
-          <label class="label py-0"><span class="label-text text-xs">From Date</span></label>
-          <input id="filterDateFrom" type="date" class="input input-sm input-bordered w-full" />
+        <div class="mod-filter">
+          <label for="filterDateFrom" class="mod-filter-label">From Date</label>
+          <input id="filterDateFrom" type="date" class="input input-sm input-bordered" />
         </div>
-        <div class="w-40">
-          <label class="label py-0"><span class="label-text text-xs">To Date</span></label>
-          <input id="filterDateTo" type="date" class="input input-sm input-bordered w-full" />
+        <div class="mod-filter">
+          <label for="filterDateTo" class="mod-filter-label">To Date</label>
+          <input id="filterDateTo" type="date" class="input input-sm input-bordered" />
         </div>
-        <div class="flex gap-2 items-end ml-auto">
+        <div class="mod-filters-actions">
           <button id="btnSearch" class="btn btn-sm btn-primary">
-            <span class="material-icons mr-1">search</span>Search
+            <span class="material-icons">search</span>Search
           </button>
           <button id="btnClear" class="btn btn-sm btn-outline">
-            <span class="material-icons mr-1">clear_all</span>Clear
+            <span class="material-icons">clear_all</span>Clear
           </button>
           <button id="btnCancel" class="btn btn-sm btn-warning" disabled>
-            <span class="material-icons mr-1">cancel</span>Cancel
+            <span class="material-icons">cancel</span>Cancel
           </button>
         </div>
       </div>

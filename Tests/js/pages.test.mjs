@@ -4,7 +4,7 @@
 // rendered as text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { JSDOM, VirtualConsole } from 'jsdom';
 
 const wwwroot = new URL('../../wwwroot/', import.meta.url);
@@ -1028,6 +1028,47 @@ test('process log: status badges stay in their cells; login.css positions only t
   }
 });
 
+// [TaskStatus id (Helpers/GlobalEnums.cs), label, badge color class]; 990 stands for a status without a color of its own
+const statusBadges = [
+  [30, 'Not Started', 'status-badge-neutral'], [31, 'Started', 'badge-info'], [32, 'Approved', 'status-badge-teal'],
+  [33, 'Rejected', 'badge-error'], [34, 'Cancelled', 'status-badge-dark'], [35, 'Completed', 'badge-success'],
+  [36, 'Failed', 'badge-error'], [37, 'Successful', 'badge-success'], [38, 'Warning', 'badge-warning'],
+  [39, 'Successful Nothing Processed', 'status-badge-light-blue'], [990, 'Unknown', 'status-badge-neutral']
+];
+
+test('process log: every status gets the badge color of its meaning, an unknown one a neutral color, and each color has CSS', async () => {
+  const page = await openProcessLog({ items: statusBadges.map(([status, label], i) => processLogRow(i + 1, status, label)) });
+  try {
+    const { window, document: doc } = page;
+    await waitFor(() => gridRows(doc).length === statusBadges.length, 'a row per status');
+    const rules = Array.from(doc.styleSheets).flatMap(sheet => Array.from(sheet.cssRules)).filter(rule => rule.selectorText);
+    const daisyBadges = readFileSync(new URL('../../node_modules/daisyui/components/badge.css', import.meta.url), 'utf8');
+    const designTokens = read('css/app-modern.css');
+    assert.ok(doc.querySelector('link[href="/css/app-modern.css"]'), 'processlog.html loads the design tokens');
+    gridRows(doc).forEach((row, i) => {
+      const [status, label, color] = statusBadges[i];
+      const badge = row.querySelectorAll('td')[3].querySelector('.badge');
+      assert.equal(badge.textContent, label, `status ${status}`);
+      assert.deepEqual([...badge.classList], ['badge', color], `status ${status}`);
+      assert.equal(window.getComputedStyle(badge).whiteSpace, 'nowrap', `${label} stays on one line`);
+      if (!color.startsWith('status-badge-')) {
+        assert.match(daisyBadges, new RegExp(`\\.${color}\\b`), `${color} is a daisyUI badge color`);
+        return;
+      }
+      // A color of processlog.html: only for badges of the grid, with a background and a text color from existing tokens
+      const own = rules.filter(rule => rule.selectorText.includes(color));
+      assert.deepEqual(own.map(rule => rule.selectorText), [`#grid .badge.${color}`], color);
+      assert.ok(own[0].style.backgroundColor && own[0].style.color, color);
+      for (const [, token] of own[0].style.cssText.matchAll(/var\((--[\w-]+)\)/g)) assert.match(designTokens, new RegExp(`${token}:`), token);
+    });
+    // The bell counter of shared.js is a .badge outside the grid: no status color reaches it
+    const counter = await waitFor(() => doc.getElementById('notificationCount'), 'bell counter');
+    assert.ok(rules.filter(rule => rule.selectorText.includes('status-badge-')).every(rule => !counter.matches(rule.selectorText)));
+  } finally {
+    await page.close();
+  }
+});
+
 // ---------------------------------------------------------------------------------------------------------------
 // Enter in search filters (bugs 4 to 8): on every filter of every page Enter does what the Search button does, once
 // ---------------------------------------------------------------------------------------------------------------
@@ -1055,6 +1096,15 @@ const searchPages = [
   {
     name: 'contracts', html: 'contracts.html', path: '/contracts', script: 'js/contracts.js', api: '/api/contracts?', searchesOnOpen: true,
     fields: { txtContractId: ['31', 'contractId'], ddlState: ['Draft', 'state'], txtName: ['Ana', 'name'], dtFrom: ['2026-01-01', 'fromDate'], dtTo: ['2026-01-31', 'toDate'] }
+  },
+  {
+    name: 'event log', html: 'eventlog.html', path: '/eventlog', script: 'js/eventlog.js', api: '/api/event-log?', searchesOnOpen: true, searchButton: 'searchBtn',
+    fields: { typeFilter: ['2', 'type'], fromDate: ['2026-01-01T00:00', 'from'], toDate: ['2026-01-31T23:59', 'to'] }
+  },
+  {
+    name: 'users', html: 'users.html', path: '/users', script: 'js/users.js', api: '/api/users?', searchesOnOpen: true,
+    ready: (doc) => doc.getElementById('fltTeam').options.length > 1,
+    fields: { fltName: ['ana', 'name'], fltEmail: ['ana@example.com', 'email'], fltTeam: ['SALES', 'team'] }
   }
 ];
 const searchPage = (name) => searchPages.find(s => s.name === name);
@@ -1068,6 +1118,7 @@ async function openSearchPage(spec, { fillFilters = true } = {}) {
       if (url.startsWith('/whoami')) return whoamiAdmin();
       if (url.startsWith('/api/tasks/lookups')) return jsonResponse({ priority: [{ id: 26, name: 'Urgent' }], status: [{ id: 31, name: 'Started' }] });
       if (url.startsWith('/api/stores')) return jsonResponse({ items: [{ id: 1, name: 'Store 1' }, { id: 2, name: 'Store 2' }] });
+      if (url.startsWith('/api/groups')) return jsonResponse({ items: [{ id: 3, code: 'SALES' }] });
       if (method === 'GET' && url.startsWith(spec.api)) searches.push(url);
       return undefined;
     }
@@ -1107,7 +1158,7 @@ for (const spec of searchPages) {
         for (const [value, param] of Object.values(spec.fields)) assert.equal(query[param], value, param);
         assert.equal(query.page, '1');
 
-        doc.getElementById('btnSearch').click();
+        doc.getElementById(spec.searchButton ?? 'btnSearch').click();
         await waitFor(() => searches.length > before + 1, 'search after clicking Search');
         assert.equal(searches[before + 1], searches[before]);
       } finally {
@@ -1187,6 +1238,55 @@ for (const [name, field, warning] of [
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Grid filter toolbars: every grid page lays out its filters with the shared toolbar of app-modern.css
+// ---------------------------------------------------------------------------------------------------------------
+
+// [page, toolbar, filter controls in their order, action buttons in their order]
+const filterToolbars = [
+  ['contracts.html', '#contractsFilters', ['txtContractId', 'ddlState', 'txtName', 'dtFrom', 'dtTo'], ['btnSearch', 'btnClear']],
+  ['eventlog.html', '#eventlogContent .mod-filters', ['typeFilter', 'fromDate', 'toDate'], ['searchBtn', 'clearBtn']],
+  ['notes.html', '#notesFilters', ['fltContractId', 'fltProductId'], ['btnSearch', 'btnClear']],
+  ['processlog.html', '#processLogFilters', ['filterProcess', 'filterStatus', 'filterDateFrom', 'filterDateTo'], ['btnSearch', 'btnClear', 'btnCancel']],
+  ['products.html', '#productsFilters', ['fltQuery', 'fltStore'], ['btnSearch', 'btnClear']],
+  ['tasks.html', '#tasksFilters', ['filterTaskId', 'filterContractId', 'filterPriority', 'filterStatus'], ['btnSearch', 'btnClean']],
+  ['users.html', 'main .mod-filters', ['fltName', 'fltEmail', 'fltTeam'], ['btnSearch', 'btnClear']]
+];
+// Tailwind layout utilities only exist in the generated dist/output.css, which is not in the repository; sr-only hides a label
+const tailwindLayout = /^([a-z]+:)?(grid|grid-cols-\d+|col-span-\d+|col-start-\d+|flex|flex-wrap|gap(-[xy])?-\d+|w-(\d+|full|auto)|ml-auto|justify-\w+|items-\w+|self-\w+|sr-only)$/;
+
+for (const [html, toolbar, filters, actions] of filterToolbars) {
+  test(`filter toolbar of ${html}: every filter has a visible label, the grid has a column per filter and the actions come last`, () => {
+    const { document: doc } = new JSDOM(read(html)).window;
+    assert.ok(doc.querySelector('link[rel="stylesheet"][href="/css/app-modern.css"]'), 'the page loads the shared toolbar styles');
+    const card = doc.querySelector(toolbar);
+    assert.ok(card.classList.contains('mod-filters'));
+    const grid = card.querySelector(':scope > .mod-filters-grid');
+    assert.ok(grid.classList.contains(`mod-filters-cols-${filters.length}`), 'the column class matches the number of filters');
+    assert.match(read('css/app-modern.css'), new RegExp(`\\.mod-filters-cols-${filters.length} \\{ grid-template-columns`), 'app-modern.css lays out that many filters');
+
+    const cells = [...grid.children];
+    assert.deepEqual(cells.map(c => c.className), [...filters.map(() => 'mod-filter'), 'mod-filters-actions'], 'only the filters, then the actions');
+    filters.forEach((id, i) => {
+      const control = cells[i].querySelector('input, select');
+      const label = cells[i].querySelector('label');
+      assert.equal(control.id, id, 'the filters keep their order');
+      assert.deepEqual([...control.labels], [label], `${id} has one label`);
+      assert.ok(label.classList.contains('mod-filter-label') && label.textContent.trim(), `${id}: a visible label that names the filter`);
+    });
+    assert.deepEqual([...cells.at(-1).querySelectorAll('button')].map(b => b.id), actions, 'Search first, then the other actions');
+    const ids = [...doc.querySelectorAll('[id]')].map(e => e.id);
+    assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), [], 'no duplicate ids');
+
+    // The layout works without dist/output.css, and no page-specific CSS sizes this toolbar differently from the others
+    for (const el of card.querySelectorAll('*')) assert.deepEqual([...el.classList].filter(c => tailwindLayout.test(c)), [], `<${el.tagName.toLowerCase()} id="${el.id}">`);
+    const pageCss = [...doc.querySelectorAll('style')].map(s => s.textContent).concat(
+      [...doc.querySelectorAll('link[rel="stylesheet"][href^="/css/"]')].map(l => l.getAttribute('href').slice(1))
+        .filter(path => path !== 'css/app-modern.css' && existsSync(new URL(path, wwwroot))).map(read)).join('\n');
+    for (const id of [card.id, ...filters, ...actions].filter(Boolean)) assert.doesNotMatch(pageCss, new RegExp(`#${id}(?![\\w-])`), `page CSS for #${id}`);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Contracts grid: Contract ID filter (bug 9), sorting (bug 10) and Refunded Date column (bug 11)
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -1200,7 +1300,7 @@ function contractGridRow(id, overrides = {}) {
   };
 }
 
-async function openContractsGrid(rows, { totalPages = 1 } = {}) {
+async function openContractsGrid(rows, { totalPages = 1, respond } = {}) {
   const searches = [];
   const exports = [];
   const page = await loadPage({
@@ -1214,7 +1314,7 @@ async function openContractsGrid(rows, { totalPages = 1 } = {}) {
       }
       if (method === 'GET' && url.startsWith('/api/contracts?')) {
         searches.push(url);
-        return jsonResponse({ items: rows, totalCount: rows.length * totalPages, totalPages });
+        return respond?.(url) ?? jsonResponse({ items: rows, totalCount: rows.length * totalPages, totalPages });
       }
       return undefined;
     }
@@ -1251,6 +1351,104 @@ test('contracts: Contract ID is the first filter, combines with the other filter
     await run(() => doc.getElementById('btnClear').click(), 'search after Clear');
     assert.equal(doc.getElementById('txtContractId').value, '');
     assert.equal('contractId' in last(), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: a Contract ID search shows only the contract the server returned, and an older, slower search cannot replace it', async () => {
+  // The search without an ID (e.g. the dates entered first) is slow, like a count over every contract of a year, and answers last
+  let answerOlderSearch;
+  const { page, searches } = await openContractsGrid([contractGridRow(31)], {
+    respond: (url) => {
+      const query = queryOf(url);
+      if (query.contractId === '1001266') return jsonResponse({ items: [contractGridRow(1001266)], totalCount: 1, totalPages: 1 });
+      if (query.fromDate === '2026-01-01') return new Promise(resolve => {
+        answerOlderSearch = () => resolve(jsonResponse({ items: [contractGridRow(1001267), contractGridRow(1232)], totalCount: 901141, totalPages: 90115 }));
+      });
+      return undefined;
+    }
+  });
+  try {
+    const doc = page.document;
+    const shownIds = () => gridRows(doc).map(row => cellText(row, 0));
+    doc.getElementById('dtFrom').value = '2026-01-01';
+    doc.getElementById('dtTo').value = '2027-01-01';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => searches.length === 2, 'search without an ID');
+
+    doc.getElementById('txtContractId').value = '1001266';
+    doc.getElementById('ddlState').value = 'Cancelled';
+    doc.getElementById('txtName').value = 'Ana';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => searches.length === 3, 'search with the ID');
+    assert.deepEqual(queryOf(searches[2]), { page: '1', pageSize: '10', contractId: '1001266', state: 'Cancelled', name: 'Ana', fromDate: '2026-01-01', toDate: '2027-01-01' });
+    await waitFor(() => shownIds().join() === '1001266', 'the contract with the ID');
+
+    answerOlderSearch();
+    await settle(100);
+    assert.deepEqual(shownIds(), ['1001266']);
+    assert.equal(doc.getElementById('pageCountInfo').textContent, 'Total records: 1');
+    assert.equal(doc.getElementById('pageInfo').textContent, 'Page 1 of 1');
+    assert.deepEqual([doc.getElementById('prevPage').disabled, doc.getElementById('nextPage').disabled], [true, true]);
+    assert.ok(doc.getElementById('loadingOverlay').classList.contains('hidden'));
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: a search refused for an invalid Contract ID also discards an older search that is still running', async () => {
+  let answerOlderSearch;
+  const { page, searches, exports } = await openContractsGrid([contractGridRow(31)], {
+    respond: (url) => {
+      const query = queryOf(url);
+      if (query.fromDate === '2026-01-01' && !query.contractId) return new Promise(resolve => {
+        answerOlderSearch = () => resolve(jsonResponse({ items: [contractGridRow(1001267), contractGridRow(1232)], totalCount: 901141, totalPages: 90115 }));
+      });
+      return undefined;
+    }
+  });
+  try {
+    const { window, document: doc } = page;
+    window.URL.createObjectURL = () => 'blob:contracts';
+    window.URL.revokeObjectURL = () => {};
+    window.HTMLAnchorElement.prototype.click = function () {};
+    const shown = () => ({ ids: gridRows(doc).map(row => cellText(row, 0)), total: doc.getElementById('pageCountInfo').textContent, pager: doc.getElementById('pageInfo').textContent });
+    const loading = () => !doc.getElementById('loadingOverlay').classList.contains('hidden');
+    const warnings = () => page.toasts.filter(t => t.type === 'warning' && t.message === contractIdWarning).length;
+    const before = shown();
+    doc.getElementById('dtFrom').value = '2026-01-01';
+    doc.getElementById('dtTo').value = '2027-01-01';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => searches.length === 2 && loading(), 'search without an ID');
+
+    doc.getElementById('txtContractId').value = 'abc';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => warnings() === 1, 'Contract ID warning');
+    assert.equal(loading(), false);
+
+    answerOlderSearch();
+    await settle(100);
+    assert.deepEqual(shown(), before);
+
+    // Sorting and Export with the invalid ID are refused the same way and show nothing new
+    doc.querySelectorAll('#grid thead th')[0].click();
+    doc.getElementById('exportBtn').click();
+    await settle(100);
+    assert.equal(warnings(), 3);
+    assert.deepEqual([searches.length, exports.length], [2, 0]);
+    assert.deepEqual(shown(), before);
+    assert.equal(loading(), false);
+
+    // A later valid search works, and Clear searches without the ID again
+    doc.getElementById('txtContractId').value = '31';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => searches.length === 3 && !loading(), 'search with a valid ID');
+    assert.equal(queryOf(searches[2]).contractId, '31');
+    assert.deepEqual(shown().ids, ['31']);
+    doc.getElementById('btnClear').click();
+    await waitFor(() => searches.length === 4, 'search after Clear');
+    assert.equal('contractId' in queryOf(searches[3]), false);
   } finally {
     await page.close();
   }
@@ -1385,6 +1583,565 @@ test('contracts: Allocation Status sorts on the server, and rows keep the order 
     // Sorting is done by the database for all pages; the grid shows the rows as received
     assert.deepEqual(gridRows(doc).map(r => cellText(r, 0)), ['35', '31', '33']);
     assert.deepEqual(gridRows(doc).map(r => cellText(r, 1)), ['[ ]', '[ ', '[ ']);
+  } finally {
+    await page.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Product details: the Inventory three-dot menu (bug 13) and deactivating a product note (bug 14)
+// ---------------------------------------------------------------------------------------------------------------
+
+// The element a browser hits at the position of `element`. The /dist/output.css build (daisyUI 5) has
+// .dropdown:not(.dropdown-close):focus-within > [tabindex]:first-child { pointer-events: none } (the same for .dropdown-open), so a
+// dropdown trigger with a tabindex stops receiving the pointer once it is focused or open and the .dropdown behind it is hit instead
+// (measured in Chromium). jsdom does no hit testing and does not match :focus-within, so the rule is applied here.
+function underPointer(element) {
+  const dropdown = element.parentElement;
+  const triggerWithoutPointerEvents = !!dropdown && dropdown.classList.contains('dropdown') && !dropdown.classList.contains('dropdown-close')
+    && element.matches('[tabindex]:first-child')
+    && (dropdown.classList.contains('dropdown-open') || dropdown.contains(element.ownerDocument.activeElement));
+  return triggerWithoutPointerEvents ? dropdown : element;
+}
+
+// A mouse click as a browser delivers it: pointerdown and mousedown where the pointer is (mousedown focuses the nearest focusable
+// element), pointerup and mouseup where it is at release, then click on the innermost element that contains both
+function realClick(window, element) {
+  const init = { bubbles: true, cancelable: true, composed: true, view: window, button: 0 };
+  const pressed = underPointer(element);
+  pressed.dispatchEvent(new window.PointerEvent('pointerdown', { ...init, buttons: 1, pointerType: 'mouse', isPrimary: true }));
+  if (pressed.dispatchEvent(new window.MouseEvent('mousedown', { ...init, buttons: 1, detail: 1 }))) {
+    const focusable = pressed.closest('button:not([disabled]), a[href], input, select, textarea, [tabindex]');
+    if (focusable) focusable.focus(); else window.document.activeElement?.blur();
+  }
+  const released = underPointer(element);
+  released.dispatchEvent(new window.PointerEvent('pointerup', { ...init, pointerType: 'mouse', isPrimary: true }));
+  released.dispatchEvent(new window.MouseEvent('mouseup', { ...init, detail: 1 }));
+  let target = pressed;
+  while (!target.contains(released)) target = target.parentElement;
+  target.dispatchEvent(new window.MouseEvent('click', { ...init, detail: 1 }));
+}
+
+function productVariant(id, overrides = {}) {
+  const n = id - 200;
+  return {
+    id, size: `S${String(n).padStart(2, '0')}`, color: n % 2 ? 'Blue' : 'Red', amount: 100 + n, isActive: true, photoFileName: '',
+    qtyStore1: n, qtyStore2: n, qtyStore1Stamp: 0, qtyStore2Stamp: 0, stamp: 0, ...overrides
+  };
+}
+
+// Product 7 with twelve inventory rows (two pages; 203 is inactive), a main note (11) and another note (12)
+function newProductState(overrides = {}) {
+  return {
+    variants: Array.from({ length: 12 }, (_, i) => productVariant(201 + i, i === 2 ? { isActive: false } : {})),
+    notes: [
+      { id: 11, subject: 'Main subject', comment: 'Main comment', text: 'Main comment', isMain: true, isActive: true, inputDt: '2026-01-02 10:00:00', inputUserCode: 'admin', stamp: 4 },
+      { id: 12, subject: 'Care', comment: 'Wash cold', text: 'Wash cold', isMain: false, isActive: true, inputDt: '2026-01-01 10:00:00', inputUserCode: 'admin', stamp: 5 }
+    ],
+    productLoads: [], noteLoads: 0, variantActions: [], noteUpdates: [], otherWrites: [],
+    ...overrides
+  };
+}
+
+function productRoute(state) {
+  return (method, url, body) => {
+    if (url.startsWith('/whoami')) return whoamiAdmin();
+    const path = url.split('?')[0];
+    if (method === 'GET' && path === '/api/products/7') {
+      state.productLoads.push(url);
+      const { sortBy, sortDir } = queryOf(url);
+      const variants = state.variants.map(v => ({ ...v }));
+      if (sortBy) variants.sort((a, b) => (a[sortBy] < b[sortBy] ? -1 : a[sortBy] > b[sortBy] ? 1 : 0) * (sortDir === 'desc' ? -1 : 1));
+      return jsonResponse({ id: 7, name: 'Dress', isActive: true, stamp: 3, inputDt: '2026-01-01 09:00:00', variants });
+    }
+    if (method === 'GET' && path === '/api/products/7/notes') {
+      state.noteLoads++;
+      return jsonResponse({ items: state.notes.map(n => ({ ...n })), totalCount: state.notes.length, totalPages: 1 });
+    }
+    const variantAction = path.match(/^\/api\/product-variants\/(\d+)\/(activate|deactivate|delete)$/);
+    if (method === 'POST' && variantAction) {
+      const [, id, action] = variantAction;
+      state.variantActions.push(`${action} ${id}`);
+      if (state.refuseVariantActions) return emptyResponse(403);
+      if (action === 'delete') state.variants = state.variants.filter(v => v.id !== Number(id));
+      else state.variants.find(v => v.id === Number(id)).isActive = action === 'activate';
+      return jsonResponse({ success: true, message: `Product Inventory has been successfully ${action}d.` });
+    }
+    const noteUpdate = path.match(/^\/api\/notes\/(\d+)$/);
+    if (method === 'PUT' && noteUpdate) {
+      const id = Number(noteUpdate[1]);
+      state.noteUpdates.push({ id, body });
+      if (state.refuseNoteUpdate) return state.refuseNoteUpdate();
+      const note = state.notes.find(n => n.id === id);
+      // Like the server: only a request with the note's current stamp changes it
+      if (body.Stamp !== note.stamp) {
+        return jsonResponse({ success: false, message: `Your changes to note ${id} cannot be saved because another user has changed it. You need to discard your changes and reapply them.` });
+      }
+      if ('IsActive' in body) note.isActive = body.IsActive;
+      if ('Subject' in body) note.subject = body.Subject;
+      if ('Comment' in body) { note.comment = body.Comment; note.text = body.Comment; }
+      note.stamp++;
+      return jsonResponse({ success: true, id, stamp: note.stamp });
+    }
+    if (method !== 'GET') state.otherWrites.push(`${method} ${url}`);
+    return undefined;
+  };
+}
+
+async function openProductDetails(state) {
+  const page = await loadPage({
+    html: 'product-details.html', url: 'http://localhost/products/7', scripts: ['js/shared.js', 'js/product-details.js'],
+    storage: { isLoggedIn: 'true', roleId: '8' }, route: productRoute(state)
+  });
+  return whenReady(page, () => state.noteLoads >= 1 && variantRow(page.document, 201), 'product details');
+}
+
+const variantRow = (doc, id) => doc.querySelector(`#variantsTable tbody tr[data-vid="${id}"]`);
+const variantRows = (doc) => Array.from(doc.querySelectorAll('#variantsTable tbody tr[data-vid]'));
+const inventoryMenuOpen = (doc) => !doc.getElementById('variantsMenuContent').classList.contains('hidden')
+  && doc.getElementById('variantsMenu').classList.contains('dropdown-open');
+// The menu entries a user can choose: shown and not disabled
+const inventoryMenuActions = (doc) => Array.from(doc.querySelectorAll('#variantsMenuContent a'))
+  .filter(a => !a.classList.contains('hidden') && !a.classList.contains('pointer-events-none'))
+  .map(a => a.textContent.trim().split(/\s+/).pop());
+const noteRow = (doc, id) => doc.querySelector(`#notesTable tbody tr[data-nid="${id}"]`);
+const noteRowIds = (doc) => Array.from(doc.querySelectorAll('#notesTable tbody tr[data-nid]')).map(r => r.getAttribute('data-nid'));
+
+test('product details: a real click on the Inventory three-dot button opens the menu with the actions of the selected row, and the action targets that row', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const { document: doc, window } = page;
+    const button = doc.getElementById('variantsMenuButton');
+    realClick(window, variantRow(doc, 202));
+    assert.ok(variantRow(doc, 202).classList.contains('active'));
+    assert.equal(inventoryMenuOpen(doc), false);
+
+    realClick(window, button);
+
+    assert.ok(inventoryMenuOpen(doc), 'the menu opens');
+    assert.equal(button.getAttribute('aria-expanded'), 'true');
+    assert.deepEqual(inventoryMenuActions(doc), ['Deactivate', 'Delete']);
+
+    realClick(window, doc.getElementById('menuDeactivateVariant'));
+
+    assert.equal(inventoryMenuOpen(doc), false, 'choosing an action closes the menu');
+    await waitFor(() => state.productLoads.length === 2, 'grid refresh');
+    await settle();
+    assert.deepEqual(state.variantActions, ['deactivate 202']);
+    assert.equal(cellText(variantRow(doc, 202), 6), 'Inactive');
+    assert.equal(cellText(variantRow(doc, 201), 6), 'Active');
+    assert.ok(page.toasts.some(t => t.type === 'info' && t.message === 'Product Inventory has been successfully deactivated.'));
+    assert.deepEqual(errorToasts(page), []);
+    assert.deepEqual(page.pageErrors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: another selected Inventory row retargets the menu, which closes on a click outside, Escape, the button and an action', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const { document: doc, window } = page;
+    const button = doc.getElementById('variantsMenuButton');
+    realClick(window, variantRow(doc, 202));
+    realClick(window, button);
+    assert.deepEqual(inventoryMenuActions(doc), ['Deactivate', 'Delete']);
+
+    // Selecting the inactive row is a click outside the menu: it closes, and opens again with that row's actions
+    realClick(window, variantRow(doc, 203));
+    assert.equal(inventoryMenuOpen(doc), false);
+    realClick(window, button);
+    assert.ok(inventoryMenuOpen(doc));
+    assert.deepEqual(inventoryMenuActions(doc), ['Activate', 'Delete']);
+    doc.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    assert.equal(inventoryMenuOpen(doc), false);
+    realClick(window, button);
+    realClick(window, button);
+    assert.equal(inventoryMenuOpen(doc), false);
+    assert.equal(button.getAttribute('aria-expanded'), 'false');
+    // Keyboard: Enter or Space on the focused button clicks it
+    button.focus();
+    button.click();
+    assert.ok(inventoryMenuOpen(doc));
+    realClick(window, doc.getElementById('menuActivateVariant'));
+    assert.equal(inventoryMenuOpen(doc), false);
+
+    await waitFor(() => state.variantActions.length === 1, 'activate request');
+    await settle();
+    assert.deepEqual(state.variantActions, ['activate 203']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: without a selected Inventory row, or once the selected row was deleted, the menu offers no action and none runs', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const { document: doc, window } = page;
+    const button = doc.getElementById('variantsMenuButton');
+    realClick(window, button);
+    assert.ok(inventoryMenuOpen(doc));
+    assert.deepEqual(inventoryMenuActions(doc), []);
+    doc.getElementById('menuDeleteVariant').click();
+    await settle();
+    assert.deepEqual(state.variantActions, []);
+    assert.ok(page.toasts.some(t => t.type === 'warning' && t.message === 'Please select an inventory row first.'));
+
+    realClick(window, variantRow(doc, 205));
+    realClick(window, button);
+    realClick(window, doc.getElementById('menuDeleteVariant'));
+    const dialog = doc.getElementById('variantDeleteConfirm');
+    await waitFor(() => isOpen(dialog), 'delete confirmation');
+    doc.getElementById('variantConfirmOk').click();
+    await waitFor(() => state.productLoads.length === 2, 'grid refresh');
+    await settle();
+    assert.deepEqual(state.variantActions, ['delete 205']);
+    assert.equal(variantRow(doc, 205), null);
+
+    // The deleted row is no longer selected: the menu offers nothing for it
+    realClick(window, button);
+    assert.ok(inventoryMenuOpen(doc));
+    assert.deepEqual(inventoryMenuActions(doc), []);
+    doc.getElementById('menuDeactivateVariant').click();
+    doc.getElementById('menuDeleteVariant').click();
+    await settle();
+    assert.deepEqual(state.variantActions, ['delete 205']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: the Inventory menu keeps working after sorting and paging, and acts on the row selected there', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const { document: doc, window } = page;
+    const button = doc.getElementById('variantsMenuButton');
+    for (const dir of ['asc', 'desc']) {
+      const loads = state.productLoads.length;
+      realClick(window, doc.querySelector('#variantsTable thead th'));
+      await waitFor(() => state.productLoads.length === loads + 1, `sort by size ${dir}`);
+      assert.deepEqual([queryOf(state.productLoads.at(-1)).sortBy, queryOf(state.productLoads.at(-1)).sortDir], ['size', dir]);
+    }
+    await waitFor(() => variantRows(doc)[0]?.getAttribute('data-vid') === '212', 'sorted rows');
+    realClick(window, variantRow(doc, 212));
+    realClick(window, button);
+    assert.ok(inventoryMenuOpen(doc));
+    realClick(window, doc.getElementById('menuDeactivateVariant'));
+    await waitFor(() => state.productLoads.length === 4, 'refresh after the action');
+    await settle();
+
+    doc.getElementById('variantsNext').click();
+    assert.deepEqual(variantRows(doc).map(r => r.getAttribute('data-vid')), ['202', '201']);
+    realClick(window, variantRow(doc, 201));
+    realClick(window, button);
+    assert.ok(inventoryMenuOpen(doc));
+    assert.deepEqual(inventoryMenuActions(doc), ['Deactivate', 'Delete']);
+    realClick(window, doc.getElementById('menuDeactivateVariant'));
+
+    await waitFor(() => state.variantActions.length === 2, 'action on page 2');
+    assert.deepEqual(state.variantActions, ['deactivate 212', 'deactivate 201']);
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: an Inventory action the server refuses shows no success and leaves the row as it was', async () => {
+  const state = newProductState({ refuseVariantActions: true });
+  const page = await openProductDetails(state);
+  try {
+    const { document: doc, window } = page;
+    realClick(window, variantRow(doc, 204));
+    realClick(window, doc.getElementById('variantsMenuButton'));
+    assert.ok(inventoryMenuOpen(doc));
+    realClick(window, doc.getElementById('menuDeactivateVariant'));
+
+    await waitFor(() => state.variantActions.length === 1, 'deactivate request');
+    await settle();
+    assert.deepEqual(state.variantActions, ['deactivate 204']);
+    assert.equal(page.toasts.some(t => t.type === 'info'), false);
+    assert.equal(cellText(variantRow(doc, 204), 6), 'Active');
+    assert.equal(inventoryMenuOpen(doc), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: an Inventory selection lasts only while its row is shown: paging or sorting it away clears it', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const { document: doc, window } = page;
+    const button = doc.getElementById('variantsMenuButton');
+    const selected = () => variantRows(doc).filter(r => r.classList.contains('active')).map(r => r.getAttribute('data-vid'));
+    const openDisabled = () => doc.getElementById('btnOpenVariant').disabled;
+    const pageSize = doc.getElementById('variantsPageSizeSel');
+    const setPageSize = (value) => { pageSize.value = value; pageSize.dispatchEvent(new window.Event('change', { bubbles: true })); };
+
+    // Another page: the row selected on page 1 is no longer selected, so nothing can act on it
+    realClick(window, variantRow(doc, 202));
+    doc.getElementById('variantsNext').click();
+    assert.deepEqual(selected(), []);
+    assert.equal(openDisabled(), true);
+    realClick(window, button);
+    assert.deepEqual(inventoryMenuActions(doc), []);
+    doc.getElementById('menuDeactivateVariant').click();
+    doc.getElementById('menuDeleteVariant').click();
+    await settle();
+    assert.deepEqual(state.variantActions, []);
+    doc.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    doc.getElementById('variantsPrev').click();
+    assert.deepEqual(selected(), []);
+
+    // A larger page that still shows the row keeps it selected
+    realClick(window, variantRow(doc, 204));
+    setPageSize('20');
+    assert.deepEqual(selected(), ['204']);
+    assert.equal(openDisabled(), false);
+    setPageSize('10');
+
+    // Sorting keeps the row selected while it stays on the page and clears it when it moves to another page
+    realClick(window, variantRow(doc, 201));
+    realClick(window, doc.querySelector('#variantsTable thead th'));
+    await waitFor(() => state.productLoads.length === 2, 'sorted ascending');
+    await settle();
+    assert.deepEqual(selected(), ['201']);
+    realClick(window, doc.querySelector('#variantsTable thead th'));
+    await waitFor(() => state.productLoads.length === 3, 'sorted descending');
+    await settle();
+    assert.deepEqual(selected(), []);
+    assert.equal(openDisabled(), true);
+
+    // Deactivating keeps the still shown row selected, now offering Activate
+    realClick(window, variantRow(doc, 212));
+    realClick(window, button);
+    realClick(window, doc.getElementById('menuDeactivateVariant'));
+    await waitFor(() => state.productLoads.length === 4, 'refresh after deactivating');
+    await settle();
+    assert.deepEqual(selected(), ['212']);
+    realClick(window, button);
+    assert.deepEqual(inventoryMenuActions(doc), ['Activate', 'Delete']);
+    assert.deepEqual(state.variantActions, ['deactivate 212']);
+  } finally {
+    await page.close();
+  }
+});
+
+// Opens note `id` in the note popup, clears Active and clicks Save
+async function deactivateNoteInPopup(page, id) {
+  const { document: doc, window } = page;
+  const dialog = doc.getElementById('noteModal');
+  realClick(window, noteRow(doc, id));
+  doc.getElementById('btnOpenNote').click();
+  await waitFor(() => isOpen(dialog), 'note popup');
+  assert.equal(doc.getElementById('noteActive').checked, true);
+  doc.getElementById('noteActive').checked = false;
+  doc.getElementById('noteSave').click();
+  return dialog;
+}
+
+test('product details: deactivating a note changes that note in place (PUT with its stamp, no POST), shows success and refreshes the grid without a duplicate', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const doc = page.document;
+    realClick(page.window, noteRow(doc, 12));
+    doc.getElementById('btnOpenNote').click();
+    await waitFor(() => isOpen(doc.getElementById('noteModal')), 'note popup');
+    assert.equal(doc.getElementById('noteSubject').value, 'Care');
+    assert.equal(doc.getElementById('noteComment').value, 'Wash cold');
+    doc.getElementById('noteCancel').click();
+
+    const dialog = await deactivateNoteInPopup(page, 12);
+
+    await waitFor(() => !isOpen(dialog), 'popup to close');
+    await waitFor(() => state.noteLoads === 2, 'notes reload');
+    await settle();
+    assert.deepEqual(state.noteUpdates, [{ id: 12, body: { IsActive: false, Stamp: 5 } }]);
+    assert.deepEqual(state.otherWrites, []);
+    assert.deepEqual(noteRowIds(doc), ['11', '12']);
+    assert.equal(cellText(noteRow(doc, 12), 3), 'Inactive');
+    assert.equal(cellText(noteRow(doc, 11), 3), 'Active');
+    assert.ok(page.toasts.some(t => t.type === 'info' && t.message === 'Note has been deactivated.'));
+    assert.deepEqual(errorToasts(page), []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: the note popup sends only the fields the user changed, so a note without a subject keeps it empty', async () => {
+  // Notes saved together with a new product have no subject; the popup shows their comment as the subject
+  const state = newProductState();
+  state.notes.push({ id: 13, subject: '', comment: 'Saved with the product', text: 'Saved with the product', isMain: false, isActive: true, inputDt: '2026-01-01 08:00:00', inputUserCode: 'admin', stamp: 2 });
+  const page = await openProductDetails(state);
+  try {
+    const doc = page.document;
+    const dialog = await deactivateNoteInPopup(page, 13);
+    await waitFor(() => !isOpen(dialog), 'popup to close');
+    await waitFor(() => state.noteLoads === 2, 'notes reload');
+
+    realClick(page.window, noteRow(doc, 12));
+    doc.getElementById('btnOpenNote').click();
+    await waitFor(() => isOpen(dialog), 'note popup');
+    doc.getElementById('noteComment').value = 'Wash at 30 degrees';
+    doc.getElementById('noteSave').click();
+    await waitFor(() => state.noteUpdates.length === 2, 'second update');
+    await settle();
+
+    assert.deepEqual(state.noteUpdates, [
+      { id: 13, body: { IsActive: false, Stamp: 2 } },
+      { id: 12, body: { IsActive: true, Stamp: 5, Comment: 'Wash at 30 degrees' } }
+    ]);
+    assert.equal(state.notes.find(n => n.id === 13).subject, '');
+    assert.deepEqual(state.otherWrites, []);
+    assert.ok(page.toasts.some(t => t.type === 'info' && t.message === 'Note has been successfully updated.'));
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: the main note is not deactivated: a warning, no request, the popup stays open and the note stays active', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const doc = page.document;
+
+    const dialog = await deactivateNoteInPopup(page, 11);
+
+    const warning = await waitFor(() => page.toasts.find(t => t.type === 'warning'), 'warning toast');
+    assert.equal(warning.message, 'Main notes cannot be deactivated.');
+    await settle();
+    assert.ok(isOpen(dialog));
+    assert.deepEqual(state.noteUpdates, []);
+    assert.deepEqual(state.otherWrites, []);
+    assert.equal(page.toasts.some(t => t.type === 'info'), false);
+    assert.deepEqual(noteRowIds(doc), ['11', '12']);
+    assert.equal(cellText(noteRow(doc, 11), 3), 'Active');
+  } finally {
+    await page.close();
+  }
+});
+
+test('product details: a note change the server refuses shows why, no success, keeps the popup open and reloads the notes', async () => {
+  const refusals = [
+    { type: 'error', respond: () => jsonResponse({ success: false, message: 'Your changes to note 12 cannot be saved because another user has changed it. You need to discard your changes and reapply them.' }) },
+    { type: 'warning', respond: () => jsonResponse({ success: false, message: 'Main notes cannot be deactivated.' }, 400) }
+  ];
+  for (const refusal of refusals) {
+    const state = newProductState({ refuseNoteUpdate: refusal.respond });
+    const page = await openProductDetails(state);
+    try {
+      const doc = page.document;
+
+      const dialog = await deactivateNoteInPopup(page, 12);
+
+      const toast = await waitFor(() => page.toasts.find(t => t.type === refusal.type), `${refusal.type} toast`);
+      assert.equal(toast.message, (await refusal.respond().json()).message);
+      await waitFor(() => state.noteLoads === 2, 'notes reload');
+      await settle();
+      assert.ok(isOpen(dialog));
+      assert.equal(state.noteUpdates.length, 1);
+      assert.deepEqual(state.otherWrites, []);
+      assert.equal(page.toasts.some(t => t.type === 'info'), false);
+      assert.deepEqual(noteRowIds(doc), ['11', '12']);
+      assert.equal(cellText(noteRow(doc, 12), 3), 'Active');
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('product details: after a stamp conflict the open popup keeps the stamp it was opened with, so only a reopened popup can save', async () => {
+  const state = newProductState();
+  const page = await openProductDetails(state);
+  try {
+    const doc = page.document;
+    const dialog = doc.getElementById('noteModal');
+    const note12 = () => state.notes.find(n => n.id === 12);
+    const openNote12 = async () => {
+      realClick(page.window, noteRow(doc, 12));
+      doc.getElementById('btnOpenNote').click();
+      await waitFor(() => isOpen(dialog), 'note popup');
+    };
+    await openNote12();
+    // Another user changes the note while this popup is open
+    Object.assign(note12(), { comment: 'Changed by another user', text: 'Changed by another user', stamp: 6 });
+    doc.getElementById('noteActive').checked = false;
+
+    doc.getElementById('noteSave').click();
+    await waitFor(() => state.noteUpdates.length === 1 && state.noteLoads === 2, 'refused save and notes reload');
+    await settle();
+    assert.ok(isOpen(dialog));
+    assert.equal(cellText(noteRow(doc, 12), 0), 'Changed by another user');
+
+    // Save again without reopening: still the stamp the popup was opened with, so it is refused again
+    doc.getElementById('noteSave').click();
+    await waitFor(() => state.noteUpdates.length === 2, 'second save');
+    await settle();
+    assert.deepEqual(state.noteUpdates.map(u => u.body.Stamp), [5, 5]);
+    assert.ok(isOpen(dialog));
+    assert.deepEqual([note12().isActive, note12().comment, note12().stamp], [true, 'Changed by another user', 6]);
+    assert.equal(page.toasts.some(t => t.type === 'info'), false);
+    assert.equal(page.toasts.filter(t => t.message.includes('another user has changed it')).length, 2);
+
+    // Reopened, the popup shows the newer note and saves with its stamp
+    dialog.close();
+    await openNote12();
+    assert.equal(doc.getElementById('noteComment').value, 'Changed by another user');
+    doc.getElementById('noteActive').checked = false;
+    doc.getElementById('noteSave').click();
+    await waitFor(() => !isOpen(dialog), 'popup to close');
+    await settle();
+    assert.deepEqual(state.noteUpdates.at(-1).body, { IsActive: false, Stamp: 6 });
+    assert.deepEqual([note12().isActive, note12().comment], [false, 'Changed by another user']);
+    assert.ok(page.toasts.some(t => t.type === 'info' && t.message === 'Note has been deactivated.'));
+    assert.deepEqual(state.otherWrites, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('notes: Deactivate keeps a main product note active with a warning, and sends the stamp when it deactivates another note', async () => {
+  const notes = [
+    { id: 11, contractId: null, productId: 7, subject: 'Main', comment: 'c', isActive: true, isMain: true, status: 'Main', inputDt: '', inputUserId: 124, inputUserCode: 'admin', stamp: 4 },
+    { id: 12, contractId: null, productId: 7, subject: 'Other', comment: 'c', isActive: true, isMain: false, status: 'Active', inputDt: '', inputUserId: 124, inputUserCode: 'admin', stamp: 5 }
+  ];
+  const puts = [];
+  let searches = 0;
+  const page = await loadPage({
+    html: 'notes.html', url: 'http://localhost/notes', scripts: ['js/shared.js', 'js/notes.js'],
+    storage: { isLoggedIn: 'true', roleId: '8' },
+    route: (method, url, body) => {
+      if (url.startsWith('/whoami')) return whoamiAdmin();
+      const one = url.match(/^\/api\/notes\/(\d+)$/);
+      if (method === 'GET' && one) return jsonResponse(notes.find(n => n.id === Number(one[1])));
+      if (method === 'GET' && url.startsWith('/api/notes?')) { searches++; return jsonResponse({ items: notes, totalCount: notes.length, totalPages: 1 }); }
+      if (method === 'PUT' && one) { puts.push({ id: Number(one[1]), body }); return jsonResponse({ success: true, id: Number(one[1]) }); }
+      return undefined;
+    }
+  });
+  try {
+    const doc = page.document;
+    const row = (id) => Array.from(doc.querySelectorAll('#notesTable tbody tr')).find(tr => cellText(tr, 0) === String(id));
+    doc.getElementById('fltProductId').value = '7';
+    doc.getElementById('btnSearch').click();
+    await whenReady(page, () => row(11) && row(12), 'notes');
+
+    row(11).click();
+    doc.getElementById('notesMenuDeactivate').click();
+    const warning = await waitFor(() => page.toasts.find(t => t.type === 'warning'), 'warning toast');
+    assert.equal(warning.message, 'Main notes cannot be deactivated.');
+    await waitFor(() => searches === 2, 'grid reload after the action');
+    await settle();
+    assert.deepEqual(puts, []);
+
+    row(12).click();
+    doc.getElementById('notesMenuDeactivate').click();
+    await waitFor(() => page.toasts.some(t => t.type === 'info' && t.message === 'Note has been deactivated.'), 'success toast');
+    assert.deepEqual(puts, [{ id: 12, body: { IsActive: false, Stamp: 5 } }]);
   } finally {
     await page.close();
   }

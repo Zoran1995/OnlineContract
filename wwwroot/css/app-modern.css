@@ -276,20 +276,119 @@
   box-shadow: var(--shadow-sm);
   padding: var(--s4);
   margin-bottom: var(--s3);
+  /* The filter layout follows the width of this card (container queries below), not the width of the window */
+  container: mod-filters / inline-size;
 }
 
+/* Grid filter toolbar: a label above every filter, the same height and box for every filter and action button, and the
+   actions (Search, Clear, ...) together on the right. mod-filters-cols-N (N = number of filters) shows the filters in one
+   row of equal columns once the card is wide enough for them; before that two columns, and one filter per row on phones.
+     <div class="mod-filters-grid mod-filters-cols-3">
+       <div class="mod-filter"><label class="mod-filter-label" for="f1">Filter</label><input id="f1" class="input input-sm input-bordered" /></div>
+       ...
+       <div class="mod-filters-actions"><button class="btn btn-sm btn-primary">Search</button><button class="btn btn-sm">Clear</button></div>
+     </div> */
 .mod-filters-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: var(--s3);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s2);
   align-items: end;
 }
 
+.mod-filter { min-width: 0; }
+
+.mod-filter-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 0.75rem;
+  line-height: 1rem;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The same box, height and font for every filter and action button, whatever other stylesheets the page loads */
+.mod-filters-grid .input,
+.mod-filters-grid .select,
+.mod-filters-grid .btn {
+  box-sizing: border-box;
+  height: 36px;
+  min-height: 36px;
+  border-radius: var(--radius-sm);
+  font-family: inherit;
+  font-size: 0.875rem;
+}
+
+.mod-filters-grid .input,
+.mod-filters-grid .select {
+  width: 100%;
+  min-width: 0;
+  padding: 0 8px;
+  line-height: 34px;
+  border: 1px solid var(--fallback-bc, oklch(var(--bc) / 0.2));
+}
+
+.mod-filters-grid .select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 2rem; /* room for the arrow */
+}
+
+.mod-filters-grid .btn { padding: 6px 10px; }
+.mod-filters-grid .btn .material-icons { margin: 0; }
+
+/* Actions: equally wide buttons; on phones they share the last row, and a button that does not fit wraps to a full row */
 .mod-filters-actions {
   display: flex;
-  gap: var(--s2);
-  justify-content: flex-end;
-  align-items: flex-end;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  gap: var(--s1);
+}
+.mod-filters-actions > .btn { flex: 1 1 7rem; }
+
+/* A message under the filters (e.g. "No data found"); it takes no space while its text is hidden */
+.mod-filters-message {
+  margin-top: var(--s1);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--ink-500);
+}
+.mod-filters-message:has(> .hidden:only-child) { display: none; }
+
+/* Two columns; the actions go in the right column, or in a row of their own (on the right) when they start a new row */
+@container mod-filters (min-width: 34rem) {
+  .mod-filters-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mod-filters-actions {
+    display: grid;
+    grid-column: auto;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    justify-self: end;
+  }
+  .mod-filters-actions:nth-child(odd) { grid-column: 1 / -1; }
+}
+
+/* One row: the filters in equal columns (one or two filters keep a compact width) and the actions on the right */
+.mod-filters-cols-1 { --mod-filter-count: 1; }
+.mod-filters-cols-2 { --mod-filter-count: 2; }
+@container mod-filters (min-width: 35rem) {
+  .mod-filters-cols-1,
+  .mod-filters-cols-2 { grid-template-columns: repeat(var(--mod-filter-count), minmax(0, 18rem)) minmax(0, 1fr) auto; }
+  .mod-filters-cols-1 > .mod-filters-actions,
+  .mod-filters-cols-2 > .mod-filters-actions { grid-column: -2 / -1; }
+}
+@container mod-filters (min-width: 55rem) {
+  .mod-filters-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)) auto; }
+  .mod-filters-cols-3 > .mod-filters-actions { grid-column: -2 / -1; }
+}
+@container mod-filters (min-width: 65rem) {
+  .mod-filters-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)) auto; }
+  .mod-filters-cols-4 > .mod-filters-actions { grid-column: -2 / -1; }
+}
+@container mod-filters (min-width: 70rem) {
+  .mod-filters-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)) auto; }
+  .mod-filters-cols-5 > .mod-filters-actions { grid-column: -2 / -1; }
 }
 
 /* ============================================

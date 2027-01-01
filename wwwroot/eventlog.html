@@ -3,6 +3,7 @@
 <html lang="en" data-theme="pastel">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>KidzStyle · Event Logs</title>
   <link href="https://cdn.jsdelivr.net/npm/daisyui@4.12.10/dist/full.css" rel="stylesheet" />
   <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet"/>
@@ -43,31 +44,31 @@
       <h1 class="mod-toolbar-title">Event Logs</h1>
     </div>
     <div class="mod-filters">
-      <div class="grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
-        <div>
-          <label class="label"><span class="label-text">Type</span></label>
-          <select id="typeFilter" class="select select-sm select-bordered w-full">
+      <div class="mod-filters-grid mod-filters-cols-3">
+        <div class="mod-filter">
+          <label for="typeFilter" class="mod-filter-label">Type</label>
+          <select id="typeFilter" class="select select-sm select-bordered">
             <option value="0" selected>All</option>
             <option value="1">Information</option>
             <option value="2">Warning</option>
             <option value="3">Error</option>
           </select>
         </div>
-        <div>
-          <label class="label"><span class="label-text">From Date</span></label>
-          <input id="fromDate" type="datetime-local" class="input input-sm input-bordered w-full" />
+        <div class="mod-filter">
+          <label for="fromDate" class="mod-filter-label">From Date</label>
+          <input id="fromDate" type="datetime-local" class="input input-sm input-bordered" />
         </div>
-        <div>
-          <label class="label"><span class="label-text">To Date</span></label>
-          <input id="toDate" type="datetime-local" class="input input-sm input-bordered w-full" />
+        <div class="mod-filter">
+          <label for="toDate" class="mod-filter-label">To Date</label>
+          <input id="toDate" type="datetime-local" class="input input-sm input-bordered" />
         </div>
-        <div class="w-full flex gap-2 justify-end md:col-start-5">
+        <div class="mod-filters-actions">
           <button id="searchBtn" class="btn btn-sm btn-primary">Search</button>
           <button id="clearBtn" class="btn btn-sm btn-outline" disabled>Clear</button>
         </div>
-        <div class="text-sm text-gray-500 col-span-1 md:col-span-5">
-          <span id="emptyState" class="hidden">No data found for selected filters.</span>
-        </div>
+      </div>
+      <div class="mod-filters-message">
+        <span id="emptyState" class="hidden">No data found for selected filters.</span>
       </div>
     </div>
   </section>

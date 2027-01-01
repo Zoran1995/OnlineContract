@@ -151,6 +151,12 @@ namespace OnlineContract.Controllers
                         var newIsActive = upd.IsActive.HasValue ? upd.IsActive.Value : existing.IsActive;
                         var newIsDeleted = upd.IsDeleted.HasValue ? upd.IsDeleted.Value : existing.IsDeleted;
                         var newIsMain = (dto.SetMainId.HasValue && dto.SetMainId.Value == upd.Id) ? 1 : (existing.IsMain ? 1 : 0);
+                        // A note that is also a product's main note stays active here too, as in the product note endpoints
+                        if (existing.ProductId.HasValue && existing.IsActive && !newIsActive && newIsMain == 1)
+                        {
+                            await tx.RollbackAsync();
+                            return JsonResultHelper.StableJson(_env, new { success = false, message = NotesController.MainNoteCannotBeDeactivatedMessage });
+                        }
 
                         if (!upd.Stamp.HasValue)
                         {
@@ -252,6 +258,11 @@ namespace OnlineContract.Controllers
                     {
                         var existing = await _db.Notes.FirstOrDefaultAsync(x => x.Id == upd.Id && x.ContractId == id && !x.IsDeleted);
                         if (existing == null) continue;
+                        if (existing.ProductId.HasValue && existing.IsActive && upd.IsActive == false && (existing.IsMain || dto.SetMainId == upd.Id))
+                        {
+                            await tx.RollbackAsync();
+                            return JsonResultHelper.StableJson(_env, new { success = false, message = NotesController.MainNoteCannotBeDeactivatedMessage });
+                        }
                         if (!upd.Stamp.HasValue || upd.Stamp.Value != existing.Stamp)
                         {
                             await tx.RollbackAsync();

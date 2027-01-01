@@ -46,22 +46,22 @@
     </div>
 
     <section id="notesFilters" class="mod-filters">
-      <div class="grid grid-cols-1 md:grid-cols-5 gap-4 items-end">
-        <div>
-          <label class="label"><span class="label-text">Contract id</span></label>
-          <input id="fltContractId" class="input input-sm input-bordered w-full" type="text" placeholder="Contract id" />
+      <div class="mod-filters-grid mod-filters-cols-2">
+        <div class="mod-filter">
+          <label for="fltContractId" class="mod-filter-label">Contract id</label>
+          <input id="fltContractId" class="input input-sm input-bordered" type="text" placeholder="Contract id" />
         </div>
-        <div>
-          <label class="label"><span class="label-text">Product id</span></label>
-          <input id="fltProductId" class="input input-sm input-bordered w-full" type="text" placeholder="Product id" />
+        <div class="mod-filter">
+          <label for="fltProductId" class="mod-filter-label">Product id</label>
+          <input id="fltProductId" class="input input-sm input-bordered" type="text" placeholder="Product id" />
         </div>
-        <div class="w-full flex gap-2 justify-end md:col-start-5">
-          <button id="btnSearch" class="btn btn-sm btn-primary"><span class="material-icons mr-2">search</span> Search</button>
-          <button id="btnClear" class="btn btn-sm btn-outline"><span class="material-icons mr-2">clear_all</span> Clear</button>
+        <div class="mod-filters-actions">
+          <button id="btnSearch" class="btn btn-sm btn-primary"><span class="material-icons">search</span> Search</button>
+          <button id="btnClear" class="btn btn-sm btn-outline"><span class="material-icons">clear_all</span> Clear</button>
         </div>
-        <div class="text-sm text-gray-500 col-span-1 md:col-span-5">
-          <span id="emptyState" class="hidden">No data found for selected filters.</span>
-        </div>
+      </div>
+      <div class="mod-filters-message">
+        <span id="emptyState" class="hidden">No data found for selected filters.</span>
       </div>
     </section>
 

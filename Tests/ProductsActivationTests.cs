@@ -1,5 +1,11 @@
 using System.Linq;
+using System.Net;
 using System.Net.Http.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using OnlineContract.Data;
+using OnlineContract.Helpers;
+using OnlineContract.Models;
 using Xunit;
 
 namespace OnlineContract.Tests
@@ -51,6 +57,47 @@ namespace OnlineContract.Tests
             var resp = await client.PostAsync($"/api/products/{id}/activate?stamp=999999", new System.Net.Http.StringContent(""));
             var body = await resp.Content.ReadFromJsonAsync<System.Text.Json.Nodes.JsonObject>();
             Assert.True(body!["success"]!.GetValue<bool>() == false);
+        }
+
+        [Fact]
+        public async System.Threading.Tasks.Task InventoryMenuActions_WithoutAStaffRole_AreRefused_AndChangeNothing()
+        {
+            // The Inventory three-dot menu only offers Activate, Deactivate and Delete; the server decides who may run them
+            int variantId;
+            using (var scope = _factory.Services.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var product = new Product { Name = "Inventory " + Guid.NewGuid().ToString("N")[..8], IsActive = true, IsDeleted = false, InputDt = DateTime.Now, Stamp = 0 };
+                db.Products.Add(product);
+                await db.SaveChangesAsync();
+                var variant = new ProductVariant { ProductId = product.Id, Size = "M", Color = "Red", Amount = 100m, IsActive = true, IsDeleted = false };
+                db.ProductVariants.Add(variant);
+                await db.SaveChangesAsync();
+                variantId = variant.Id;
+            }
+            var refused = new[]
+            {
+                await TestUsers.CreateAndLoginAsync(_factory, (int)UserRole.Customer),
+                await TestUsers.CreateAndLoginAsync(_factory, 1),
+                await TestUsers.CreateAndLoginAsync(_factory, 3),
+                _factory.CreateClientNoRedirect()
+            };
+
+            foreach (var client in refused)
+                foreach (var action in new[] { "deactivate", "activate", "delete" })
+                    Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync($"/api/product-variants/{variantId}/{action}", null)).StatusCode);
+
+            Assert.Equal((true, false), await VariantStateAsync(variantId));
+            var worker = await TestUsers.CreateAndLoginAsync(_factory, (int)UserRole.Worker);
+            Assert.Equal(HttpStatusCode.OK, (await worker.PostAsync($"/api/product-variants/{variantId}/deactivate", null)).StatusCode);
+            Assert.Equal((false, false), await VariantStateAsync(variantId));
+        }
+
+        private async System.Threading.Tasks.Task<(bool IsActive, bool IsDeleted)> VariantStateAsync(int variantId)
+        {
+            using var scope = _factory.Services.CreateScope();
+            var v = await scope.ServiceProvider.GetRequiredService<AppDbContext>().ProductVariants.AsNoTracking().SingleAsync(x => x.Id == variantId);
+            return (v.IsActive, v.IsDeleted);
         }
 
         private static string ExtractCookie(string setCookieHeader, string cookieName)

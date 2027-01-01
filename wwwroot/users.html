@@ -71,27 +71,27 @@
 
     <!-- Filter bar -->
     <section class="mod-filters">
-      <div class="flex flex-wrap items-end gap-3">
-        <div class="w-40">
-          <label class="label py-0"><span class="label-text text-xs">Name</span></label>
-          <input id="fltName" class="input input-sm input-bordered w-full" type="text" placeholder="name/code" />
+      <div class="mod-filters-grid mod-filters-cols-3">
+        <div class="mod-filter">
+          <label for="fltName" class="mod-filter-label">Name</label>
+          <input id="fltName" class="input input-sm input-bordered" type="text" placeholder="name/code" />
         </div>
-        <div class="w-44">
-          <label class="label py-0"><span class="label-text text-xs">Email</span></label>
-          <input id="fltEmail" class="input input-sm input-bordered w-full" type="text" placeholder="email" />
+        <div class="mod-filter">
+          <label for="fltEmail" class="mod-filter-label">Email</label>
+          <input id="fltEmail" class="input input-sm input-bordered" type="text" placeholder="email" />
         </div>
-        <div class="w-36">
-          <label class="label py-0"><span class="label-text text-xs">Team</span></label>
-          <select id="fltTeam" class="select select-sm select-bordered w-full">
+        <div class="mod-filter">
+          <label for="fltTeam" class="mod-filter-label">Team</label>
+          <select id="fltTeam" class="select select-sm select-bordered">
             <option value="" selected>All teams</option>
           </select>
         </div>
-        <div class="flex gap-2 items-end ml-auto">
-          <button id="btnSearch" class="btn btn-sm btn-primary"><span class="material-icons mr-1">search</span>Search</button>
-          <button id="btnClear" class="btn btn-sm btn-outline"><span class="material-icons mr-1">clear_all</span>Clear</button>
+        <div class="mod-filters-actions">
+          <button id="btnSearch" class="btn btn-sm btn-primary"><span class="material-icons">search</span>Search</button>
+          <button id="btnClear" class="btn btn-sm btn-outline"><span class="material-icons">clear_all</span>Clear</button>
         </div>
       </div>
-      <div class="text-sm text-gray-500 mt-2">
+      <div class="mod-filters-message">
         <span id="emptyState" class="hidden">No data found for selected filters.</span>
       </div>
     </section>

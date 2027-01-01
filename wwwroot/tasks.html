@@ -10,29 +10,6 @@
   <link rel="stylesheet" href="/css/login.css" />
   <link rel="stylesheet" href="/css/app-modern.css" />
   <link href="/dist/output.css" rel="stylesheet">
-  <style>
-    /* Compact filters + buttons (match Notes/Contracts/Users) */
-    #tasksFilters .select.select-sm,
-    #tasksFilters .input.input-sm {
-      height: 32px;
-      padding: 4px 10px;
-      font-size: 14px;
-      line-height: 1.2;
-    }
-    #tasksFilters select {
-      -webkit-appearance: none;
-      appearance: none;
-      padding-top: 4px;
-      padding-bottom: 4px;
-    }
-    #tasksFilters .btn.btn-sm {
-      height: 32px;
-      min-height: 32px;
-      line-height: 1.2;
-      padding-left: 10px;
-      padding-right: 10px;
-    }
-  </style>
 </head>
 <body class="bg-base-200 text-base-content">
   <div class="navbar bg-base-100 shadow sticky top-0 z-50">
@@ -61,29 +38,29 @@
 
     <!-- Filters -->
     <div id="tasksFilters" class="mod-filters">
-      <div class="flex flex-wrap items-end gap-3">
-        <div class="w-28">
-          <label class="label py-0"><span class="label-text text-xs">Task ID</span></label>
-          <input id="filterTaskId" type="number" class="input input-sm input-bordered w-full" placeholder="123" />
+      <div class="mod-filters-grid mod-filters-cols-4">
+        <div class="mod-filter">
+          <label for="filterTaskId" class="mod-filter-label">Task ID</label>
+          <input id="filterTaskId" type="number" class="input input-sm input-bordered" placeholder="123" />
         </div>
-        <div class="w-28">
-          <label class="label py-0"><span class="label-text text-xs">Contract ID</span></label>
-          <input id="filterContractId" type="number" class="input input-sm input-bordered w-full" placeholder="456" />
+        <div class="mod-filter">
+          <label for="filterContractId" class="mod-filter-label">Contract ID</label>
+          <input id="filterContractId" type="number" class="input input-sm input-bordered" placeholder="456" />
         </div>
-        <div class="w-40">
-          <label class="label py-0"><span class="label-text text-xs">Priority</span></label>
-          <select id="filterPriority" class="select select-sm select-bordered w-full"></select>
+        <div class="mod-filter">
+          <label for="filterPriority" class="mod-filter-label">Priority</label>
+          <select id="filterPriority" class="select select-sm select-bordered"></select>
         </div>
-        <div class="w-40">
-          <label class="label py-0"><span class="label-text text-xs">Status</span></label>
-          <select id="filterStatus" class="select select-sm select-bordered w-full"></select>
+        <div class="mod-filter">
+          <label for="filterStatus" class="mod-filter-label">Status</label>
+          <select id="filterStatus" class="select select-sm select-bordered"></select>
         </div>
-        <div class="flex gap-2 items-end ml-auto">
+        <div class="mod-filters-actions">
           <button id="btnSearch" class="btn btn-sm btn-primary">
-            <span class="material-icons mr-1">search</span>Search
+            <span class="material-icons">search</span>Search
           </button>
           <button id="btnClean" class="btn btn-sm btn-outline">
-            <span class="material-icons mr-1">clear_all</span>Clear
+            <span class="material-icons">clear_all</span>Clear
           </button>
         </div>
       </div>
