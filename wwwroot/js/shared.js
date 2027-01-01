@@ -1189,11 +1189,16 @@ function ensureNotificationUI() {
             const ddNotes = document.getElementById('ddNotes');
             const ddProducts = document.getElementById('ddProducts');
             const ddProcessLog = document.getElementById('ddProcessLog');
+            const ddProcesses = document.getElementById('ddProcesses');
+            const ddApprovalRules = document.getElementById('ddApprovalRules');
             if (ddChangeStore) ddChangeStore.classList.toggle('hidden', !isPrivileged);
             if (ddUsersTeams) ddUsersTeams.classList.toggle('hidden', !isPrivileged);
             if (ddEventLog) ddEventLog.classList.toggle('hidden', !isPrivileged);
             // System Process Log visible only to managers and administrators (roleId 7 or 8)
             if (ddProcessLog) ddProcessLog.classList.toggle('hidden', !isPrivileged);
+            // Processes and Approval Rules: managers and administrators only (the server denies everyone else)
+            if (ddProcesses) ddProcesses.classList.toggle('hidden', !isPrivileged);
+            if (ddApprovalRules) ddApprovalRules.classList.toggle('hidden', !isPrivileged);
             // Contracts and Notes should be hidden for ordinary Customers (roleId = 5)
             if (ddContracts) ddContracts.classList.toggle('hidden', (!isLoggedIn) || isCustomer);
             if (ddNotes) ddNotes.classList.toggle('hidden', (!isLoggedIn) || isCustomer);
@@ -1778,6 +1783,23 @@ function updateNotificationBadge(count) {
 window.showToast = showToast;
 window.updateNotificationBadge = updateNotificationBadge;
 window.attachTableSort = attachTableSort;
+window.bindEnterToSearch = bindEnterToSearch;
+
+// Search filters: Enter in a filter field does exactly what clicking the page's Search button does, once per key press.
+// Buttons keep their own keyboard behavior, so Enter on Clear, Cancel or another action never starts a search.
+function bindEnterToSearch(filters, searchButton) {
+  if (!filters || !searchButton || filters._oc_enterSearch) return;
+  filters._oc_enterSearch = true;
+  filters.addEventListener('keydown', (e) => {
+    // isComposing: Enter confirms an IME composition; repeat: a held-down key would send a search per repeat
+    if (e.key !== 'Enter' || e.isComposing || e.repeat || e.defaultPrevented) return;
+    const field = e.target;
+    if (!field || typeof field.matches !== 'function' || !field.matches('input, select')) return;
+    if (['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file'].includes(String(field.type).toLowerCase())) return;
+    e.preventDefault();
+    searchButton.click();
+  });
+}
 
 function dismissAll() {
   window.notifications = [];

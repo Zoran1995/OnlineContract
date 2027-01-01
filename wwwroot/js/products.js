@@ -343,11 +343,8 @@
       page = 1; load();
     });
 
-    [fltQuery].forEach(el => {
-      if (!el || el._oc_enter) return;
-      el._oc_enter = true;
-      el.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); page = 1; load(); } });
-    });
+    // Enter in any filter (name or store) runs the same search as the Search button
+    window.bindEnterToSearch?.(document.getElementById('productsFilters'), btnSearch);
 
     prevPage?.addEventListener('click', () => { if (page > 1) { page--; load(); } });
     nextPage?.addEventListener('click', () => {

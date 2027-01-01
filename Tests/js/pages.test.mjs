@@ -58,15 +58,17 @@ const settle = (ms = 60) => new Promise(r => setTimeout(r, ms));
 
 /**
  * Loads a page from wwwroot. Page scripts listed in `scripts` are evaluated after parsing (their <script src> tags
- * are not loaded); with runInlineScripts the page's inline scripts run as in a browser.
+ * are not loaded); with runInlineScripts the page's inline scripts run as in a browser. Stylesheets listed in `styles`
+ * are added as <style> elements (jsdom does not load <link> stylesheets).
  */
-async function loadPage({ html, url, scripts = [], route, storage = {}, runInlineScripts = false, fastTimers = false }) {
+async function loadPage({ html, url, scripts = [], styles = [], route, storage = {}, runInlineScripts = false, fastTimers = false }) {
   const state = { closed: false };
   const virtualConsole = new VirtualConsole();
   const pageErrors = [];
   virtualConsole.on('jsdomError', err => { if (!state.closed) pageErrors.push(err); });
   const calls = [];
   const toasts = [];
+  const recordToast = (type, message) => toasts.push({ type, message: String(message ?? '') });
   const dom = new JSDOM(read(html), {
     url,
     pretendToBeVisual: true,
@@ -75,7 +77,7 @@ async function loadPage({ html, url, scripts = [], route, storage = {}, runInlin
     beforeParse(window) {
       installDialogPolyfill(window);
       for (const [key, value] of Object.entries(storage)) window.localStorage.setItem(key, value);
-      window.showToast = (type, message) => toasts.push({ type, message: String(message ?? '') });
+      window.showToast = recordToast;
       if (fastTimers) {
         // Long delays (e.g. 5 s polling) run almost immediately
         const realSetTimeout = window.setTimeout.bind(window);
@@ -92,7 +94,16 @@ async function loadPage({ html, url, scripts = [], route, storage = {}, runInlin
       };
     }
   });
-  for (const script of scripts) dom.window.eval(read(script));
+  for (const style of styles) {
+    const element = dom.window.document.createElement('style');
+    element.textContent = read(style);
+    dom.window.document.head.appendChild(element);
+  }
+  for (const script of scripts) {
+    dom.window.eval(read(script));
+    // shared.js defines its own showToast; keep recording the toasts
+    dom.window.showToast = recordToast;
+  }
   return {
     dom,
     window: dom.window,
@@ -808,6 +819,572 @@ test('collections: product names, comments, sizes and colors are rendered as tex
     card.querySelector('.img-container').click();
     assert.ok(doc.getElementById('modalImage').getAttribute('src').endsWith(encodeURIComponent(fileName)));
     assert.equal(page.window.__xss, undefined);
+  } finally {
+    await page.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// System Process Log: Status column (bug 2) and search when the page opens (bug 3)
+// ---------------------------------------------------------------------------------------------------------------
+
+const queryOf = (url) => Object.fromEntries(new URL(url, 'http://localhost').searchParams);
+const gridRows = (doc) => Array.from(doc.querySelectorAll('#grid tbody tr'));
+const isoDate = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const whoamiAdmin = () => jsonResponse({ isAuthenticated: true, name: 'admin', roleId: 8, claims: [] });
+const loadingHidden = (doc) => doc.getElementById('loadingOverlay').classList.contains('hidden');
+const searchHint = 'Use the filters above and click Search to view process log entries.';
+
+function processLogRow(id, status, statusText) {
+  return { id, process: 'Draft Contract Purge', description: `Run ${id}`, status, statusText, initiatedBy: 'System', entryDate: '31.12.2026 10:00:00' };
+}
+
+// Waits for a page to be ready; a page that never gets there is closed, so its timers cannot keep the test run alive
+async function whenReady(page, ready, what) {
+  try {
+    await waitFor(ready, what);
+    await settle();
+    return page;
+  } catch (err) {
+    await page.close();
+    throw err;
+  }
+}
+
+// Loads the page with shared.js and login.css, as in the browser, and waits for the search that runs when it opens
+async function openProcessLog(state) {
+  state.searches = [];
+  state.posts = [];
+  const page = await loadPage({
+    html: 'processlog.html', url: 'http://localhost/processlog', scripts: ['js/shared.js', 'js/processlog.js'], styles: ['css/login.css'],
+    storage: { isLoggedIn: 'true', roleId: '8' },
+    route: (method, url) => {
+      if (url.startsWith('/whoami')) return whoamiAdmin();
+      if (method === 'GET' && url.startsWith('/api/processlog?')) {
+        state.searches.push(url);
+        if (state.respond) return state.respond(url, state.searches.length);
+        const items = state.items ?? [];
+        return jsonResponse({ items, totalCount: state.totalCount ?? items.length, totalPages: state.totalPages ?? 1 });
+      }
+      if (method !== 'GET') state.posts.push(url);
+      return undefined;
+    }
+  });
+  return whenReady(page, () => state.searches.length >= 1, 'search when the page opens');
+}
+
+test('process log: opening the page searches once with the filters it shows (today), the default sort and page 1', async () => {
+  const before = isoDate(new Date());
+  const state = { items: [processLogRow(11, 37, 'Successful')] };
+  const page = await openProcessLog(state);
+  try {
+    const doc = page.document;
+    await settle(100);
+    const from = doc.getElementById('filterDateFrom').value;
+    assert.ok([before, isoDate(new Date())].includes(from), `the default date ${from} is today`);
+    assert.equal(doc.getElementById('filterDateTo').value, from);
+    assert.equal(state.searches.length, 1);
+    assert.deepEqual(queryOf(state.searches[0]), { dateFrom: from, dateTo: from, page: '1', pageSize: '10', sortBy: 'entryDate', sortDir: 'desc' });
+    await waitFor(() => cellText(gridRows(doc)[0], 0) === '11', 'matching row');
+    assert.equal(cellText(gridRows(doc)[0], 3), 'Successful');
+    assert.ok(loadingHidden(doc));
+    assert.deepEqual(state.posts, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: when nothing matches the default filters the grid says "No results."', async () => {
+  const page = await openProcessLog({ items: [] });
+  try {
+    const doc = page.document;
+    await waitFor(() => cellText(gridRows(doc)[0], 0) === 'No results.', 'empty result');
+    assert.equal(gridRows(doc).length, 1);
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: a failed search on opening shows the usual error and hides the loading overlay', async () => {
+  const state = { respond: () => emptyResponse(500) };
+  const page = await openProcessLog(state);
+  try {
+    const toast = await waitFor(() => page.toasts.find(t => t.type === 'error'), 'error toast');
+    assert.equal(toast.message, 'Search failed');
+    assert.ok(loadingHidden(page.document));
+    assert.equal(state.searches.length, 1);
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: Search still uses the entered filters, and Clear restores the defaults without searching', async () => {
+  const state = { items: [processLogRow(11, 37, 'Successful')] };
+  const page = await openProcessLog(state);
+  try {
+    const doc = page.document;
+    const defaultDate = doc.getElementById('filterDateFrom').value;
+    doc.getElementById('filterProcess').value = 'Purge';
+    doc.getElementById('filterStatus').value = '36';
+    doc.getElementById('filterDateFrom').value = '2026-01-01';
+    doc.getElementById('filterDateTo').value = '2026-01-31';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => state.searches.length === 2, 'Search');
+    assert.deepEqual(queryOf(state.searches[1]),
+      { process: 'Purge', statusId: '36', dateFrom: '2026-01-01', dateTo: '2026-01-31', page: '1', pageSize: '10', sortBy: 'entryDate', sortDir: 'desc' });
+
+    doc.getElementById('btnClear').click();
+    await settle(100);
+    assert.equal(state.searches.length, 2);
+    assert.equal(doc.getElementById('filterProcess').value, '');
+    assert.equal(doc.getElementById('filterStatus').value, '');
+    assert.equal(doc.getElementById('filterDateFrom').value, defaultDate);
+    assert.equal(doc.getElementById('filterDateTo').value, defaultDate);
+    assert.equal(cellText(gridRows(doc)[0], 0), searchHint);
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: a slow search started on opening does not overwrite the results of a newer Search', async () => {
+  let finishFirst;
+  const state = {
+    respond: (url, n) => n === 1
+      ? new Promise(resolve => { finishFirst = () => resolve(jsonResponse({ items: [processLogRow(1, 37, 'Successful')], totalCount: 1, totalPages: 1 })); })
+      : jsonResponse({ items: [processLogRow(2, 36, 'Failed')], totalCount: 1, totalPages: 1 })
+  };
+  const page = await openProcessLog(state);
+  try {
+    const doc = page.document;
+    doc.getElementById('filterStatus').value = '36';
+    doc.getElementById('btnSearch').click();
+    await waitFor(() => cellText(gridRows(doc)[0], 0) === '2', 'results of the newer search');
+    finishFirst();
+    await settle(100);
+    assert.deepEqual(gridRows(doc).map(r => cellText(r, 0)), ['2']);
+    assert.ok(loadingHidden(doc));
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: Clear while the search started on opening is still running leaves the grid cleared', async () => {
+  let finishFirst;
+  const state = {
+    respond: () => new Promise(resolve => { finishFirst = () => resolve(jsonResponse({ items: [processLogRow(1, 37, 'Successful')], totalCount: 1, totalPages: 1 })); })
+  };
+  const page = await openProcessLog(state);
+  try {
+    const doc = page.document;
+    doc.getElementById('btnClear').click();
+    finishFirst();
+    await settle(100);
+    assert.equal(cellText(gridRows(doc)[0], 0), searchHint);
+    assert.equal(doc.getElementById('pageInfo').textContent, 'Page 0 of 0');
+    assert.ok(loadingHidden(doc));
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: the Status column shows the status text of every row, and "Unknown" when a row has none', async () => {
+  const withoutText = processLogRow(6, 38);
+  delete withoutText.statusText;
+  // The labels come from the database (lookup_set): markup in one is shown as text, never as HTML
+  const markup = '<img src=x onerror="window.__statusXss=1">Warning & "check"';
+  const state = {
+    items: [processLogRow(1, 37, 'Successful'), processLogRow(2, 36, 'Failed'), processLogRow(3, 39, 'Successful Nothing Processed'),
+      processLogRow(4, 31, 'Started'), processLogRow(5, 990, null), withoutText, processLogRow(7, 38, markup)]
+  };
+  const page = await openProcessLog(state);
+  try {
+    const { window, document: doc } = page;
+    await waitFor(() => gridRows(doc).length === 7, 'seven rows');
+    assert.equal(doc.querySelectorAll('#grid thead th')[3].textContent.trim(), 'Status');
+    assert.deepEqual(gridRows(doc).map(r => cellText(r, 3)),
+      ['Successful', 'Failed', 'Successful Nothing Processed', 'Started', 'Unknown', 'Unknown', markup]);
+    assert.equal(gridRows(doc)[6].querySelectorAll('td')[3].querySelector('.badge').children.length, 0);
+    assert.equal(window.__statusXss, undefined);
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: status badges stay in their cells; login.css positions only the bell counter', async () => {
+  const page = await openProcessLog({ items: [processLogRow(1, 37, 'Successful'), processLogRow(2, 36, 'Failed')] });
+  try {
+    const { window, document: doc } = page;
+    await waitFor(() => gridRows(doc).length === 2, 'rows');
+    // login.css gave every .badge the absolute position of the bell counter, which moved the status out of its cell
+    for (const row of gridRows(doc)) {
+      const badge = row.querySelectorAll('td')[3].querySelector('.badge');
+      assert.ok(badge, 'status badge');
+      assert.notEqual(window.getComputedStyle(badge).position, 'absolute');
+    }
+    const counter = await waitFor(() => doc.getElementById('notificationCount'), 'bell counter');
+    assert.equal(window.getComputedStyle(counter).position, 'absolute');
+  } finally {
+    await page.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Enter in search filters (bugs 4 to 8): on every filter of every page Enter does what the Search button does, once
+// ---------------------------------------------------------------------------------------------------------------
+
+// fields: element id -> [value, query parameter]
+const searchPages = [
+  {
+    name: 'process log', html: 'processlog.html', path: '/processlog', script: 'js/processlog.js', api: '/api/processlog?', searchesOnOpen: true,
+    fields: { filterProcess: ['Purge', 'process'], filterStatus: ['36', 'statusId'], filterDateFrom: ['2026-01-01', 'dateFrom'], filterDateTo: ['2026-01-31', 'dateTo'] }
+  },
+  {
+    name: 'tasks', html: 'tasks.html', path: '/tasks', script: 'js/tasks.js', api: '/api/tasks?',
+    ready: (doc) => doc.getElementById('filterStatus').options.length > 1,
+    fields: { filterTaskId: ['7', 'taskId'], filterContractId: ['5', 'contractId'], filterPriority: ['26', 'priorityId'], filterStatus: ['31', 'statusId'] }
+  },
+  {
+    name: 'notes', html: 'notes.html', path: '/notes', script: 'js/notes.js', api: '/api/notes?',
+    fields: { fltContractId: ['5', 'contractId'], fltProductId: ['100', 'productId'] }
+  },
+  {
+    name: 'products', html: 'products.html', path: '/products', script: 'js/products.js', api: '/api/products?', searchesOnOpen: true,
+    ready: (doc) => doc.getElementById('fltStore').options.length > 1,
+    fields: { fltQuery: ['shirt', 'q'], fltStore: ['2', 'storeId'] }
+  },
+  {
+    name: 'contracts', html: 'contracts.html', path: '/contracts', script: 'js/contracts.js', api: '/api/contracts?', searchesOnOpen: true,
+    fields: { txtContractId: ['31', 'contractId'], ddlState: ['Draft', 'state'], txtName: ['Ana', 'name'], dtFrom: ['2026-01-01', 'fromDate'], dtTo: ['2026-01-31', 'toDate'] }
+  }
+];
+const searchPage = (name) => searchPages.find(s => s.name === name);
+
+async function openSearchPage(spec, { fillFilters = true } = {}) {
+  const searches = [];
+  const page = await loadPage({
+    html: spec.html, url: `http://localhost${spec.path}`, scripts: ['js/shared.js', spec.script],
+    storage: { isLoggedIn: 'true', roleId: '8' },
+    route: (method, url) => {
+      if (url.startsWith('/whoami')) return whoamiAdmin();
+      if (url.startsWith('/api/tasks/lookups')) return jsonResponse({ priority: [{ id: 26, name: 'Urgent' }], status: [{ id: 31, name: 'Started' }] });
+      if (url.startsWith('/api/stores')) return jsonResponse({ items: [{ id: 1, name: 'Store 1' }, { id: 2, name: 'Store 2' }] });
+      if (method === 'GET' && url.startsWith(spec.api)) searches.push(url);
+      return undefined;
+    }
+  });
+  await whenReady(page, () => (!spec.searchesOnOpen || searches.length >= 1) && (!spec.ready || spec.ready(page.document)), `${spec.name} page`);
+  if (fillFilters) {
+    try {
+      for (const [id, [value]] of Object.entries(spec.fields)) page.document.getElementById(id).value = value;
+    } catch (err) {
+      await page.close();
+      throw err;
+    }
+  }
+  return { page, searches };
+}
+
+function pressEnter(window, element, init = {}) {
+  const event = new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init });
+  element.dispatchEvent(event);
+  return event;
+}
+
+for (const spec of searchPages) {
+  for (const field of Object.keys(spec.fields)) {
+    test(`${spec.name}: Enter in ${field} runs the same search as the Search button, once, without leaving the page`, async () => {
+      const { page, searches } = await openSearchPage(spec);
+      try {
+        const { window, document: doc } = page;
+        const before = searches.length;
+        const enter = pressEnter(window, doc.getElementById(field));
+        await waitFor(() => searches.length > before, 'search after Enter');
+        await settle();
+        assert.equal(searches.length, before + 1, 'one search per Enter');
+        assert.equal(enter.defaultPrevented, true, 'Enter is handled, so it cannot submit a form or reload the page');
+        assert.equal(window.location.href, `http://localhost${spec.path}`);
+        const query = queryOf(searches[before]);
+        for (const [value, param] of Object.values(spec.fields)) assert.equal(query[param], value, param);
+        assert.equal(query.page, '1');
+
+        doc.getElementById('btnSearch').click();
+        await waitFor(() => searches.length > before + 1, 'search after clicking Search');
+        assert.equal(searches[before + 1], searches[before]);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+}
+
+test('process log: Enter goes back to page 1 like Search and keeps the page size and the sort', async () => {
+  const state = { items: [processLogRow(1, 37, 'Successful')], totalCount: 45, totalPages: 3 };
+  const page = await openProcessLog(state);
+  try {
+    const { window, document: doc } = page;
+    const day = doc.getElementById('filterDateFrom').value;
+    doc.getElementById('pageSize').value = '20';
+    doc.getElementById('pageSize').dispatchEvent(new window.Event('change'));
+    await waitFor(() => state.searches.length === 2, 'page size');
+    doc.querySelector('#grid thead th[data-sort="status"]').click();
+    await waitFor(() => state.searches.length === 3, 'sort by status');
+    doc.getElementById('nextPage').click();
+    await waitFor(() => state.searches.length === 4, 'next page');
+    assert.equal(queryOf(state.searches[3]).page, '2');
+
+    pressEnter(window, doc.getElementById('filterProcess'));
+    await waitFor(() => state.searches.length === 5, 'Enter');
+    assert.deepEqual(queryOf(state.searches[4]), { dateFrom: day, dateTo: day, page: '1', pageSize: '20', sortBy: 'status', sortDir: 'asc' });
+  } finally {
+    await page.close();
+  }
+});
+
+test('process log: Enter in a filter never cancels or clears, and Enter on the Clear or Cancel button does not search', async () => {
+  const state = { items: [processLogRow(1, 31, 'Started')] };
+  const page = await openProcessLog(state);
+  try {
+    const { window, document: doc } = page;
+    await waitFor(() => cellText(gridRows(doc)[0], 0) === '1', 'started process');
+    gridRows(doc)[0].click();
+    assert.equal(doc.getElementById('btnCancel').disabled, false);
+    doc.getElementById('filterProcess').value = 'Purge';
+
+    pressEnter(window, doc.getElementById('filterProcess'));
+    await waitFor(() => state.searches.length === 2, 'search after Enter');
+    await settle();
+    assert.deepEqual(state.posts, []);
+    assert.equal(doc.getElementById('filterProcess').value, 'Purge');
+
+    pressEnter(window, doc.getElementById('btnClear'));
+    pressEnter(window, doc.getElementById('btnCancel'));
+    await settle(100);
+    assert.equal(state.searches.length, 2);
+    assert.deepEqual(state.posts, []);
+    assert.equal(doc.getElementById('filterProcess').value, 'Purge');
+  } finally {
+    await page.close();
+  }
+});
+
+for (const [name, field, warning] of [
+  ['tasks', 'filterTaskId', 'Please enter at least one search criteria.'],
+  ['notes', 'fltContractId', 'Provide more search criteria before proceeding.']
+]) {
+  test(`${name}: Enter without any criteria shows the same warning as Search and does not search`, async () => {
+    const { page, searches } = await openSearchPage(searchPage(name), { fillFilters: false });
+    try {
+      const { window, document: doc } = page;
+      pressEnter(window, doc.getElementById(field));
+      doc.getElementById('btnSearch').click();
+      await settle(100);
+      assert.equal(searches.length, 0);
+      assert.deepEqual(page.toasts.filter(t => t.type === 'warning').map(t => t.message), [warning, warning]);
+    } finally {
+      await page.close();
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Contracts grid: Contract ID filter (bug 9), sorting (bug 10) and Refunded Date column (bug 11)
+// ---------------------------------------------------------------------------------------------------------------
+
+const contractIdWarning = 'Contract ID must be a positive whole number.';
+
+function contractGridRow(id, overrides = {}) {
+  return {
+    id, customerFullName: 'Ana Test', amount: 100, amtMatched: 100, contractState: 'Cancelled', contractStateText: 'Cancelled',
+    entryDate: '2026-01-01 10:00:00', deliveredDate: '', writtenOffDate: '', rejectedDate: '', cancelledDate: '2026-01-05 09:00:00', refundedDate: '',
+    ...overrides
+  };
+}
+
+async function openContractsGrid(rows, { totalPages = 1 } = {}) {
+  const searches = [];
+  const exports = [];
+  const page = await loadPage({
+    html: 'contracts.html', url: 'http://localhost/contracts', scripts: ['js/shared.js', 'js/contracts.js'],
+    storage: { isLoggedIn: 'true', roleId: '8' },
+    route: (method, url) => {
+      if (url.startsWith('/whoami')) return whoamiAdmin();
+      if (method === 'GET' && url.startsWith('/api/contracts/export')) {
+        exports.push(url);
+        return { ok: true, status: 200, statusText: '', headers: { get: () => 'text/csv' }, blob: async () => ({}) };
+      }
+      if (method === 'GET' && url.startsWith('/api/contracts?')) {
+        searches.push(url);
+        return jsonResponse({ items: rows, totalCount: rows.length * totalPages, totalPages });
+      }
+      return undefined;
+    }
+  });
+  await whenReady(page, () => searches.length >= 1 && page.document.querySelectorAll('#grid tbody tr td').length > 1, 'contracts grid');
+  return { page, searches, exports };
+}
+
+test('contracts: Contract ID is the first filter, combines with the other filters, keeps sorting and paging, and Clear empties it', async () => {
+  const { page, searches } = await openContractsGrid([contractGridRow(31)], { totalPages: 2 });
+  try {
+    const doc = page.document;
+    const first = doc.querySelector('#contractsFilters input, #contractsFilters select');
+    assert.equal(first.id, 'txtContractId');
+    assert.ok(first.classList.contains('input') && first.classList.contains('input-sm') && first.classList.contains('input-bordered'));
+    const last = () => queryOf(searches.at(-1));
+    const run = async (action, what) => { const count = searches.length; action(); await waitFor(() => searches.length === count + 1, what); };
+
+    await run(() => doc.getElementById('btnSearch').click(), 'search without an ID');
+    assert.equal('contractId' in last(), false);
+
+    doc.getElementById('txtContractId').value = ' 31 ';
+    doc.getElementById('ddlState').value = 'Cancelled';
+    await run(() => doc.getElementById('btnSearch').click(), 'search with an ID');
+    assert.equal(last().contractId, '31');
+    assert.equal(last().state, 'Cancelled');
+    assert.equal(last().page, '1');
+
+    await run(() => doc.querySelectorAll('#grid thead th')[10].click(), 'sort');
+    assert.deepEqual([last().contractId, last().sortBy, last().sortDir], ['31', 'refundedDate', 'asc']);
+    await run(() => doc.getElementById('nextPage').click(), 'next page');
+    assert.deepEqual([last().contractId, last().sortBy, last().page], ['31', 'refundedDate', '2']);
+
+    await run(() => doc.getElementById('btnClear').click(), 'search after Clear');
+    assert.equal(doc.getElementById('txtContractId').value, '');
+    assert.equal('contractId' in last(), false);
+  } finally {
+    await page.close();
+  }
+});
+
+// The values of ContractIdFilterTests (C#): the page rejects and accepts the same Contract IDs as the API
+const invalidContractIds = ['abc', '12a', '1.5', '1,000', '-3', '+3', '0', '1e3', '0x1F', '2147483648', '99999999999', '1 2', '١٢',
+  '1 OR 1=1', '1; DROP TABLE dbo.contract'];
+const validContractIds = [['31', '31'], [' 42 ', '42'], ['007', '007'], ['2147483647', '2147483647']];
+
+test('contracts: an invalid Contract ID is reported and nothing is searched, by Search or by Enter', async () => {
+  const { page, searches } = await openSearchPage(searchPage('contracts'), { fillFilters: false });
+  try {
+    const { window, document: doc } = page;
+    const before = searches.length;
+    for (const value of invalidContractIds) {
+      doc.getElementById('txtContractId').value = value;
+      doc.getElementById('btnSearch').click();
+      pressEnter(window, doc.getElementById('txtContractId'));
+    }
+    await settle(100);
+    assert.equal(searches.length, before);
+    const warnings = page.toasts.filter(t => t.type === 'warning');
+    assert.equal(warnings.length, invalidContractIds.length * 2);
+    assert.ok(warnings.every(t => t.message === contractIdWarning));
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: a valid Contract ID is searched without surrounding spaces, and a blank one does not restrict the search', async () => {
+  const { page, searches } = await openSearchPage(searchPage('contracts'), { fillFilters: false });
+  try {
+    const doc = page.document;
+    for (const [value, sent] of [...validContractIds, ['   ', undefined], ['', undefined]]) {
+      const count = searches.length;
+      doc.getElementById('txtContractId').value = value;
+      doc.getElementById('btnSearch').click();
+      await waitFor(() => searches.length === count + 1, `search for "${value}"`);
+      assert.equal(queryOf(searches.at(-1)).contractId, sent, `"${value}"`);
+    }
+    assert.equal(page.toasts.filter(t => t.type === 'warning').length, 0);
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: Export sends the Contract ID filter, and an invalid one is reported instead of exported', async () => {
+  const { page, exports } = await openContractsGrid([contractGridRow(31)]);
+  try {
+    const { window, document: doc } = page;
+    window.URL.createObjectURL = () => 'blob:contracts';
+    window.URL.revokeObjectURL = () => {};
+    window.HTMLAnchorElement.prototype.click = function () {};
+    doc.getElementById('txtContractId').value = '31';
+    doc.getElementById('exportBtn').click();
+    await waitFor(() => exports.length === 1, 'export');
+    assert.equal(queryOf(exports[0]).contractId, '31');
+
+    doc.getElementById('txtContractId').value = '3x';
+    doc.getElementById('exportBtn').click();
+    await settle(100);
+    assert.equal(exports.length, 1);
+    assert.ok(page.toasts.some(t => t.type === 'warning' && t.message === contractIdWarning));
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: the Refunded Date column shows the refunded date, and stays empty without one', async () => {
+  const { page } = await openContractsGrid([contractGridRow(31, { refundedDate: '2026-02-03 14:15:16' }), contractGridRow(32)]);
+  try {
+    const doc = page.document;
+    const headers = Array.from(doc.querySelectorAll('#grid thead th')).map(th => th.firstChild.textContent.trim());
+    assert.equal(headers.length, 11);
+    assert.equal(headers[10], 'Refunded Date');
+    const rows = gridRows(doc);
+    assert.ok(rows.every(r => r.querySelectorAll('td').length === 11), 'every row has a cell for every column');
+    assert.equal(cellText(rows[0], 10), '2026-02-03 14:15:16');
+    assert.equal(cellText(rows[0], 9), '2026-01-05 09:00:00');
+    assert.equal(cellText(rows[1], 10), '');
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: every column header sorts on the server from page 1, ascending then descending', async () => {
+  const { page, searches } = await openContractsGrid([contractGridRow(31), contractGridRow(32)], { totalPages: 3 });
+  try {
+    const doc = page.document;
+    const header = (index) => doc.querySelectorAll('#grid thead th')[index];
+    const keys = ['id', 'allocationStatus', 'customerFullName', 'amount', 'contractState', 'entryDate',
+      'deliveredDate', 'writtenOffDate', 'rejectedDate', 'cancelledDate', 'refundedDate'];
+    assert.equal(doc.querySelectorAll('#grid thead th').length, keys.length);
+    for (const [index, key] of keys.entries()) {
+      let count = searches.length;
+      doc.getElementById('nextPage').click();
+      await waitFor(() => searches.length === count + 1, 'page 2');
+      assert.equal(queryOf(searches.at(-1)).page, '2');
+
+      for (const dir of ['asc', 'desc']) {
+        count = searches.length;
+        header(index).click();
+        await waitFor(() => searches.length === count + 1, `${key} ${dir}`);
+        const query = queryOf(searches.at(-1));
+        assert.deepEqual([query.sortBy, query.sortDir, query.page], [key, dir, '1'], key);
+        const indicator = dir === 'asc' ? ' ▲' : ' ▼';
+        await waitFor(() => header(index).querySelector('.sort-indicator')?.textContent === indicator, `${key} ${dir} indicator`);
+        assert.equal(header(index).style.cursor, 'pointer');
+      }
+    }
+  } finally {
+    await page.close();
+  }
+});
+
+test('contracts: Allocation Status sorts on the server, and rows keep the order the server sorted them in', async () => {
+  // The server's answer for Allocation Status descending: fully allocated ("[ ]") first; the grid must not reorder the page
+  const rows = [contractGridRow(35, { amount: 50, amtMatched: 50 }), contractGridRow(31, { amount: 80, amtMatched: 20 }), contractGridRow(33, { amount: 10, amtMatched: 0 })];
+  const { page, searches } = await openContractsGrid(rows);
+  try {
+    const doc = page.document;
+    const allocation = doc.querySelectorAll('#grid thead th')[1];
+    for (const dir of ['asc', 'desc']) {
+      const count = searches.length;
+      doc.querySelectorAll('#grid thead th')[1].click();
+      await waitFor(() => searches.length === count + 1, `allocation status ${dir}`);
+      assert.deepEqual([queryOf(searches.at(-1)).sortBy, queryOf(searches.at(-1)).sortDir], ['allocationStatus', dir]);
+    }
+    await settle();
+    assert.equal(allocation.style.cursor, 'pointer');
+    // Sorting is done by the database for all pages; the grid shows the rows as received
+    assert.deepEqual(gridRows(doc).map(r => cellText(r, 0)), ['35', '31', '33']);
+    assert.deepEqual(gridRows(doc).map(r => cellText(r, 1)), ['[ ]', '[ ', '[ ']);
   } finally {
     await page.close();
   }

@@ -108,7 +108,10 @@
 
 .bell .material-icons { pointer-events: none; }
 
-.badge {
+/* Count badges of the notification bell and the cart (#notificationCount, #cartBadge, created by shared.js).
+   Only those two: as a plain .badge rule it also moved status badges out of grid cells (System Process Log Status column).
+   :where() keeps the specificity of the former .badge selector. */
+:where(#notificationCount, #cartBadge).badge {
   position: absolute !important;
   top: -6px !important;
   right: -6px !important;

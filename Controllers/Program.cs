@@ -319,8 +319,10 @@ if (!app.Environment.IsEnvironment("Testing"))
 
 app.Use(async (ctx, next) =>
 {
-    await next.Invoke();
-    try
+    // Set when the response starts: an endpoint that writes a file (e.g. the page shells of the MapGet routes such as
+    // "/approvalrules/") has already started its response when next() returns, and headers set afterwards were dropped,
+    // so a browser could keep such a page and show it to the next user without asking the server.
+    ctx.Response.OnStarting(() =>
     {
         var path = ctx.Request.Path.Value?.ToLowerInvariant() ?? string.Empty;
         var isHtml = (ctx.Response.ContentType ?? string.Empty)
@@ -332,8 +334,9 @@ app.Use(async (ctx, next) =>
             ctx.Response.Headers["Pragma"] = "no-cache";
             ctx.Response.Headers["Expires"] = "0";
         }
-    }
-    catch { }
+        return Task.CompletedTask;
+    });
+    await next.Invoke();
 });
 
 // Static files (no-store za .html)
@@ -404,11 +407,11 @@ app.MapGet("/contracts", (HttpContext context) =>
     return Results.File(filePath, "text/html");
 }).RequireAuthorization();
 
-// Approval Rules page
+// Approval Rules page (Manager/Administrator only)
 app.MapGet("/approvalrules", (HttpContext context) =>
 {
     var rc = context.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role || c.Type.EndsWith("/role", StringComparison.OrdinalIgnoreCase))?.Value;
-    var isManager = int.TryParse(rc, out var roleId) && (roleId == 6 || roleId == 7 || roleId == 8);
+    var isManager = int.TryParse(rc, out var roleId) && (roleId == 7 || roleId == 8);
     if (!isManager) return Results.Redirect("/home");
     var filePath = Path.Combine(app.Environment.WebRootPath, "approvalrules.html");
     return Results.File(filePath, "text/html");
@@ -418,7 +421,7 @@ app.MapGet("/approvalrules", (HttpContext context) =>
 app.MapGet("/processes", (HttpContext context) =>
 {
     var rc = context.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role || c.Type.EndsWith("/role", StringComparison.OrdinalIgnoreCase))?.Value;
-    var isManager = int.TryParse(rc, out var roleId) && (roleId == 6 || roleId == 7 || roleId == 8);
+    var isManager = int.TryParse(rc, out var roleId) && (roleId == 7 || roleId == 8);
     if (!isManager) return Results.Redirect("/home");
     var filePath = Path.Combine(app.Environment.WebRootPath, "processes.html");
     return Results.File(filePath, "text/html");

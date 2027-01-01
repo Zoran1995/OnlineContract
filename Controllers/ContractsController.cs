@@ -6,6 +6,8 @@ using OnlineContract.Helpers;
 using OnlineContract.Infrastructure;
 using OnlineContract.Models;
 using OnlineContract.Services;
+using System.Globalization;
+using System.Linq.Expressions;
 using System.Security.Claims;
 
 namespace OnlineContract.Controllers
@@ -16,6 +18,8 @@ namespace OnlineContract.Controllers
     {
         private readonly AppDbContext _db;
         private readonly IHostEnvironment _env;
+
+        public const string InvalidStateMessage = "Contract State must be one of the contract states.";
 
         // Typed projection for contract grid rows to avoid dynamic expression issues
         private class ContractPageRow
@@ -29,8 +33,137 @@ namespace OnlineContract.Controllers
             public DateTime? WrittenOffDt { get; set; }
             public DateTime? RejectedDt { get; set; }
             public DateTime? CancelledDt { get; set; }
+            public DateTime? RefundedDt { get; set; }
             public string CustomerFullName { get; set; } = "";
             public string CustomerCode { get; set; } = "";
+        }
+
+        // The contract date columns are NOT NULL: 1900-01-01 stands for "no date" and is shown as an empty cell (see FmtDt)
+        private static readonly DateTime NoDate = new(1900, 1, 1);
+
+        // A contract with the user who entered it (its customer); U is null when that user does not exist
+        private sealed class ContractWithCustomer
+        {
+            public Contract C { get; set; } = null!;
+            public AxUser? U { get; set; }
+        }
+
+        // The Contracts grid filters (the export takes the same), read and validated
+        private sealed record ContractFilters(int? ContractId, int? StateId, string? Name, DateTime? From, DateTime? To);
+
+        /// <summary>
+        /// Reads the filters of the grid and the export. An invalid value is reported (the caller answers 400, like an invalid
+        /// Contract ID) instead of being left out, which would silently search without that filter.
+        /// </summary>
+        private async Task<(ContractFilters Filters, string? Error)> ReadFiltersAsync(string? contractId, string? state, string? name, string? fromDate, string? toDate)
+        {
+            var none = new ContractFilters(null, null, null, null, null);
+            if (!ContractIdFilter.TryParse(contractId, out var id)) return (none, ContractIdFilter.InvalidMessage);
+            int? stateId = null;
+            if (!string.IsNullOrWhiteSpace(state))
+            {
+                stateId = await ResolveContractStateAsync(state);
+                if (stateId == null) return (none, InvalidStateMessage);
+            }
+            if (!TryParseDate(fromDate, out var from)) return (none, "From Date must be a valid date.");
+            if (!TryParseDate(toDate, out var to)) return (none, "To Date must be a valid date.");
+            return (new ContractFilters(id, stateId, name, from, to), null);
+        }
+
+        /// <summary>
+        /// The lookup_set_id of a Contract State filter value: a state name ("WrittenOff"), its ContractState lookup label
+        /// ("Written Off", in any capitalization) or its lookup ID. Null for anything else.
+        /// </summary>
+        private async Task<int?> ResolveContractStateAsync(string state)
+        {
+            var value = state.Trim();
+            if (int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var lookupId))
+                return Enum.IsDefined(typeof(ContractState), lookupId) ? lookupId : null;
+            var stateName = Enum.GetNames<ContractState>().FirstOrDefault(n => string.Equals(n, value, StringComparison.OrdinalIgnoreCase));
+            if (stateName != null) return (int)Enum.Parse<ContractState>(stateName);
+            var label = value.ToLowerInvariant();
+            return await _db.LookupSets.AsNoTracking()
+                .Where(l => l.SetName == "ContractState" && l.Value.ToLower() == label)
+                .Select(l => (int?)l.LookupSetId)
+                .FirstOrDefaultAsync();
+        }
+
+        private static bool TryParseDate(string? value, out DateTime? date)
+        {
+            date = null;
+            if (string.IsNullOrWhiteSpace(value)) return true;
+            if (!DateTime.TryParse(value, out var parsed)) return false;
+            date = parsed;
+            return true;
+        }
+
+        /// <summary>
+        /// The contracts that match the Contracts grid filters: every populated filter must match (AND), so a Contract ID does
+        /// not bypass the state, name or date filters. The grid and its CSV export both use this, so the export holds exactly
+        /// the contracts the grid lists. With <paramref name="ownContractsOnly"/> only the contracts of <paramref name="userId"/>
+        /// (none without a valid user ID).
+        /// </summary>
+        private IQueryable<ContractWithCustomer> FilterContracts(bool ownContractsOnly, int userId, ContractFilters filters)
+        {
+            // Single-join query to avoid duplicate ax_user joins in SQL
+            var query =
+                from c in _db.Contracts.AsNoTracking()
+                where c.Id > 0 && c.IsActive && !c.IsDeleted && (!ownContractsOnly || (userId > 0 && (c.InputUserId ?? 0) == userId))
+                join u0 in _db.AxUsers.AsNoTracking() on c.InputUserId equals (int?)u0.Id into ug
+                from u in ug.DefaultIfEmpty()
+                select new ContractWithCustomer { C = c, U = u };
+
+            // Contract ID filter: exact contract_id (EF Core sends the value as a query parameter)
+            if (filters.ContractId.HasValue)
+            {
+                var id = filters.ContractId.Value;
+                query = query.Where(x => x.C.Id == id);
+            }
+
+            // Status filter: always by lookup_set_id (never internal contract_state_id)
+            if (filters.StateId.HasValue)
+            {
+                var stateId = filters.StateId.Value;
+                query = query.Where(x => (int)x.C.ContractState == stateId);
+            }
+
+            // Name search (first+last or code), single join reused for both filter and select
+            if (!string.IsNullOrWhiteSpace(filters.Name))
+            {
+                var n = filters.Name.Trim().ToLower();
+                query = query.Where(x => ((((x.U!.FirstName ?? "") + " " + (x.U!.LastName ?? "")).Trim().ToLower().Contains(n))
+                                       || ((x.U!.Code ?? "").ToLower().Contains(n))));
+            }
+
+            // Date filters on creation (input_dt aka EntryDate)
+            if (filters.From.HasValue)
+            {
+                var fd = filters.From.Value;
+                query = query.Where(x => x.C.EntryDate >= fd);
+            }
+            if (filters.To.HasValue)
+            {
+                var tdEnd = filters.To.Value.Date.AddDays(1).AddTicks(-1);
+                query = query.Where(x => x.C.EntryDate <= tdEnd);
+            }
+
+            return query;
+        }
+
+        // Sorts by a contract date column; rows without the date (NULL or 1900-01-01) come after the dated rows in both
+        // directions and, since they all show an empty cell, keep the order of the following sort keys among themselves
+        private static IOrderedQueryable<T> OrderByContractDate<T>(IQueryable<T> query, Expression<Func<T, DateTime?>> date, bool desc)
+        {
+            var value = date.Body;
+            var hasNoDate = Expression.OrElse(
+                Expression.Equal(value, Expression.Constant(null, typeof(DateTime?))),
+                Expression.AndAlso(
+                    Expression.GreaterThanOrEqual(value, Expression.Constant(NoDate, typeof(DateTime?))),
+                    Expression.LessThan(value, Expression.Constant(NoDate.AddDays(1), typeof(DateTime?)))));
+            var datedFirst = query.OrderBy(Expression.Lambda<Func<T, bool>>(hasNoDate, date.Parameters));
+            var dateOrNothing = Expression.Lambda<Func<T, DateTime?>>(
+                Expression.Condition(hasNoDate, Expression.Constant(null, typeof(DateTime?)), value), date.Parameters);
+            return desc ? datedFirst.ThenByDescending(dateOrNothing) : datedFirst.ThenBy(dateOrNothing);
         }
 
         public ContractsController(AppDbContext db, IHostEnvironment env)
@@ -41,145 +174,75 @@ namespace OnlineContract.Controllers
 
         [HttpGet]
         [Authorize]
-        public async Task<IActionResult> GetContracts([FromQuery] string? state, [FromQuery] string? name, [FromQuery] string? fromDate, [FromQuery] string? toDate, [FromQuery] int page, [FromQuery] int pageSize, [FromQuery] string? sortBy, [FromQuery] string? sortDir)
+        public async Task<IActionResult> GetContracts([FromQuery] string? contractId, [FromQuery] string? state, [FromQuery] string? name, [FromQuery] string? fromDate, [FromQuery] string? toDate, [FromQuery] int page, [FromQuery] int pageSize, [FromQuery] string? sortBy, [FromQuery] string? sortDir)
         {
             try
             {
+                var (filters, invalid) = await ReadFiltersAsync(contractId, state, name, fromDate, toDate);
+                if (invalid != null)
+                {
+                    return JsonResultHelper.StableJson(_env, new { message = invalid }, StatusCodes.Status400BadRequest);
+                }
+
                 var pageIndex = page < 1 ? 1 : page;
                 var size = pageSize <= 0 ? 10 : (pageSize > 200 ? 200 : pageSize);
 
-                var roleClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.Role)?.Value;
-                int.TryParse(roleClaim, out var roleId);
                 var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
                 int.TryParse(userIdClaim, out var currentUserId);
-                var isCustomer = roleId == (int)UserRole.Customer;
+                // Same rule as the export and CanAccessContract: staff see every contract, everyone else only their own (a user
+                // whose role is not a staff role, e.g. none or an unknown one, used to see every contract here)
+                var isStaff = Infrastructure.UserContextHelper.IsStaff(HttpContext);
 
-                // Single-join query to avoid duplicate ax_user joins in SQL
-                var baseQuery =
-                    from c in _db.Contracts.AsNoTracking()
-                    where c.Id > 0 && c.IsActive && !c.IsDeleted && (!isCustomer || ((c.InputUserId ?? 0) == currentUserId))
-                    join u0 in _db.AxUsers.AsNoTracking() on c.InputUserId equals (int?)u0.Id into ug
-                    from u in ug.DefaultIfEmpty()
-                    select new { c, u };
-
-                // Status filter: always by lookup_set_id (never internal contract_state_id)
-                if (!string.IsNullOrWhiteSpace(state))
-                {
-                    int? lookupId = null;
-                    if (Enum.TryParse<ContractState>(state, true, out var st))
-                    {
-                        lookupId = (int)st; // enum values map to lookup_set_id
-                    }
-                    else
-                    {
-                        lookupId = await _db.LookupSets.AsNoTracking()
-                            .Where(l => l.SetName == "ContractState" && l.Value == state)
-                            .Select(l => (int?)l.LookupSetId)
-                            .FirstOrDefaultAsync();
-                    }
-                    if (lookupId.HasValue)
-                    {
-                        baseQuery = baseQuery.Where(x => (int)x.c.ContractState == lookupId.Value);
-                    }
-                }
-
-                // Name search (first+last or code), single join reused for both filter and select
-                if (!string.IsNullOrWhiteSpace(name))
-                {
-                    var n = name.Trim().ToLower();
-                    baseQuery = baseQuery.Where(x => ((((x.u!.FirstName ?? "") + " " + (x.u!.LastName ?? "")).Trim().ToLower().Contains(n))
-                                                 || ((x.u!.Code ?? "").ToLower().Contains(n))));
-                }
-
-                // Date filters on creation (input_dt aka EntryDate)
-                if (!string.IsNullOrWhiteSpace(fromDate) && DateTime.TryParse(fromDate, out var fd))
-                {
-                    baseQuery = baseQuery.Where(x => x.c.EntryDate >= fd);
-                }
-                if (!string.IsNullOrWhiteSpace(toDate) && DateTime.TryParse(toDate, out var td))
-                {
-                    var tdEnd = td.Date.AddDays(1).AddTicks(-1);
-                    baseQuery = baseQuery.Where(x => x.c.EntryDate <= tdEnd);
-                }
+                var baseQuery = FilterContracts(!isStaff, currentUserId, filters);
 
                 var totalCount = await baseQuery.CountAsync();
 
-                // Sorting
+                // Sorting: the sortable columns of the Contracts grid (whitelist); any other key keeps the default order. The sort runs
+                // in the database before paging, and the contract ID breaks ties so equal values keep their order across pages.
                 var sortSpec = string.IsNullOrWhiteSpace(sortBy) ? null : new SortSpec(sortBy!.Trim(), string.Equals(sortDir, "desc", StringComparison.OrdinalIgnoreCase));
-
-                List<ContractPageRow> pageRows;
-                if (sortSpec != null && string.Equals(sortSpec.By, "customerFullName", StringComparison.OrdinalIgnoreCase))
+                var desc = sortSpec?.Desc ?? false;
+                var ordered = (sortSpec?.By ?? "").ToLowerInvariant() switch
                 {
-                    var qWithName = baseQuery.Select(x => new { x.c, x.u, name = (((x.u!.FirstName ?? "") + " " + (x.u!.LastName ?? "")).Trim()) });
-                    var orderedName = sortSpec.Desc
-                        ? qWithName.OrderByDescending(y => y.name).ThenBy(y => y.c.Id)
-                        : qWithName.OrderBy(y => y.name).ThenBy(y => y.c.Id);
-                    pageRows = await orderedName
-                        .Skip(Math.Max(0, (pageIndex - 1) * size))
-                        .Take(size)
-                        .Select(y => new ContractPageRow
-                        {
-                            Id = y.c.Id,
-                            EntryDate = y.c.EntryDate,
-                            ContractState = y.c.ContractState,
-                            Amount = y.c.Amount,
-                            AmtMatched = y.c.AmtMatched,
-                            DeliveredDt = y.c.DeliveredDt,
-                            WrittenOffDt = y.c.WrittenOffDt,
-                            RejectedDt = y.c.RejectedDt,
-                            CancelledDt = y.c.CancelledDt,
-                            CustomerFullName = y.u == null ? "" : y.name,
-                            CustomerCode = y.u == null ? "" : (y.u.Code ?? "")
-                        })
-                        .ToListAsync();
-                }
-                else
-                {
-                    var orderedOther = baseQuery.AsQueryable();
-                    if (sortSpec == null)
-                    {
-                        orderedOther = baseQuery.OrderByDescending(x => x.c.EntryDate).ThenBy(x => x.c.Id);
-                    }
-                    else if (string.Equals(sortSpec.By, "id", StringComparison.OrdinalIgnoreCase))
-                    {
-                        orderedOther = sortSpec.Desc ? baseQuery.OrderByDescending(x => x.c.Id) : baseQuery.OrderBy(x => x.c.Id);
-                    }
-                    else if (string.Equals(sortSpec.By, "entryDate", StringComparison.OrdinalIgnoreCase))
-                    {
-                        orderedOther = sortSpec.Desc ? baseQuery.OrderByDescending(x => x.c.EntryDate) : baseQuery.OrderBy(x => x.c.EntryDate);
-                    }
-                    else if (string.Equals(sortSpec.By, "amount", StringComparison.OrdinalIgnoreCase))
-                    {
-                        orderedOther = sortSpec.Desc ? baseQuery.OrderByDescending(x => x.c.Amount) : baseQuery.OrderBy(x => x.c.Amount);
-                    }
-                    else if (string.Equals(sortSpec.By, "contractState", StringComparison.OrdinalIgnoreCase))
-                    {
-                        orderedOther = sortSpec.Desc ? baseQuery.OrderByDescending(x => x.c.ContractState) : baseQuery.OrderBy(x => x.c.ContractState);
-                    }
-                    else
-                    {
-                        orderedOther = baseQuery.OrderByDescending(x => x.c.EntryDate).ThenBy(x => x.c.Id);
-                    }
+                    "id" => desc ? baseQuery.OrderByDescending(x => x.C.Id) : baseQuery.OrderBy(x => x.C.Id),
+                    // Allocation Status as the grid shows it: "[ " (not fully allocated) before "[ ]" (amt_matched = amount)
+                    "allocationstatus" => (desc
+                        ? baseQuery.OrderByDescending(x => x.C.AmtMatched == x.C.Amount ? 1 : 0)
+                        : baseQuery.OrderBy(x => x.C.AmtMatched == x.C.Amount ? 1 : 0)).ThenBy(x => x.C.Id),
+                    // The full name shown in the grid, compared with the collation of the name columns
+                    "customerfullname" => (desc
+                        ? baseQuery.OrderByDescending(x => (((x.U!.FirstName ?? "") + " " + (x.U!.LastName ?? "")).Trim()))
+                        : baseQuery.OrderBy(x => (((x.U!.FirstName ?? "") + " " + (x.U!.LastName ?? "")).Trim()))).ThenBy(x => x.C.Id),
+                    "entrydate" => (desc ? baseQuery.OrderByDescending(x => x.C.EntryDate) : baseQuery.OrderBy(x => x.C.EntryDate)).ThenBy(x => x.C.Id),
+                    "amount" => (desc ? baseQuery.OrderByDescending(x => x.C.Amount) : baseQuery.OrderBy(x => x.C.Amount)).ThenBy(x => x.C.Id),
+                    // Workflow order (the lookup_set_id), like the status and type columns of the other grids
+                    "contractstate" => (desc ? baseQuery.OrderByDescending(x => x.C.ContractState) : baseQuery.OrderBy(x => x.C.ContractState)).ThenBy(x => x.C.Id),
+                    "delivereddate" => OrderByContractDate(baseQuery, x => x.C.DeliveredDt, desc).ThenBy(x => x.C.Id),
+                    "writtenoffdate" => OrderByContractDate(baseQuery, x => x.C.WrittenOffDt, desc).ThenBy(x => x.C.Id),
+                    "rejecteddate" => OrderByContractDate(baseQuery, x => x.C.RejectedDt, desc).ThenBy(x => x.C.Id),
+                    "cancelleddate" => OrderByContractDate(baseQuery, x => x.C.CancelledDt, desc).ThenBy(x => x.C.Id),
+                    "refundeddate" => OrderByContractDate(baseQuery, x => x.C.RefundedDt, desc).ThenBy(x => x.C.Id),
+                    _ => baseQuery.OrderByDescending(x => x.C.EntryDate).ThenBy(x => x.C.Id)
+                };
 
-                    pageRows = await orderedOther
-                        .Skip(Math.Max(0, (pageIndex - 1) * size))
-                        .Take(size)
-                        .Select(x => new ContractPageRow
-                        {
-                            Id = x.c.Id,
-                            EntryDate = x.c.EntryDate,
-                            ContractState = x.c.ContractState,
-                            Amount = x.c.Amount,
-                            AmtMatched = x.c.AmtMatched,
-                            DeliveredDt = x.c.DeliveredDt,
-                            WrittenOffDt = x.c.WrittenOffDt,
-                            RejectedDt = x.c.RejectedDt,
-                            CancelledDt = x.c.CancelledDt,
-                            CustomerFullName = x.u == null ? "" : (((x.u.FirstName ?? "") + " " + (x.u.LastName ?? "")).Trim()),
-                            CustomerCode = x.u == null ? "" : (x.u.Code ?? "")
-                        })
-                        .ToListAsync();
-                }
+                var pageRows = await ordered
+                    .Skip(Math.Max(0, (pageIndex - 1) * size))
+                    .Take(size)
+                    .Select(x => new ContractPageRow
+                    {
+                        Id = x.C.Id,
+                        EntryDate = x.C.EntryDate,
+                        ContractState = x.C.ContractState,
+                        Amount = x.C.Amount,
+                        AmtMatched = x.C.AmtMatched,
+                        DeliveredDt = x.C.DeliveredDt,
+                        WrittenOffDt = x.C.WrittenOffDt,
+                        RejectedDt = x.C.RejectedDt,
+                        CancelledDt = x.C.CancelledDt,
+                        RefundedDt = x.C.RefundedDt,
+                        CustomerFullName = x.U == null ? "" : (((x.U.FirstName ?? "") + " " + (x.U.LastName ?? "")).Trim()),
+                        CustomerCode = x.U == null ? "" : (x.U.Code ?? "")
+                    })
+                    .ToListAsync();
 
                 static string FmtDt(DateTime? d)
                 {
@@ -219,7 +282,8 @@ namespace OnlineContract.Controllers
                         deliveredDate = FmtDt(x.DeliveredDt),
                         writtenOffDate = FmtDt(x.WrittenOffDt),
                         rejectedDate = FmtDt(x.RejectedDt),
-                        cancelledDate = FmtDt(x.CancelledDt)
+                        cancelledDate = FmtDt(x.CancelledDt),
+                        refundedDate = FmtDt(x.RefundedDt)
                     });
                 }
 
@@ -1130,54 +1194,38 @@ namespace OnlineContract.Controllers
 
         [HttpGet("export")]
         [Authorize]
-        public async Task<IActionResult> Export(string? state, string? name, string? fromDate, string? toDate)
+        public async Task<IActionResult> Export(string? contractId, string? state, string? name, string? fromDate, string? toDate)
         {
             try
             {
+                var (filters, invalid) = await ReadFiltersAsync(contractId, state, name, fromDate, toDate);
+                if (invalid != null)
+                {
+                    return JsonResultHelper.StableJson(_env, new { message = invalid }, StatusCodes.Status400BadRequest);
+                }
+
                 var userIdClaim = HttpContext.User?.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
                 int.TryParse(userIdClaim, out var currentUserId);
                 // Same rule as CanAccessContract: staff export every contract, everyone else only their own
                 // (previously any non-customer role, e.g. a user without a role, exported all contracts).
                 var isStaff = Infrastructure.UserContextHelper.IsStaff(HttpContext);
 
-                var q =
-                    from c in _db.Contracts.AsNoTracking()
-                    join u0 in _db.AxUsers.AsNoTracking() on c.InputUserId equals (int?)u0.Id into ug
-                    from u in ug.DefaultIfEmpty()
-                    where c.Id > 0 && (isStaff || (c.InputUserId ?? 0) == currentUserId)
-                    select new
+                // The same contracts as the grid for the same filters (including the active/not deleted rule and the state labels)
+                var filtered = FilterContracts(!isStaff, currentUserId, filters);
+
+                var rows = await filtered
+                    .OrderByDescending(x => x.C.EntryDate).ThenBy(x => x.C.Id)
+                    .Take(50000)
+                    .Select(x => new
                     {
-                        c.Id,
-                        c.EntryDate,
-                        c.ContractState,
-                        c.Amount,
-                        c.AmtMatched,
-                        CustomerFullName = u == null ? "" : ((u.FirstName ?? "") + " " + (u.LastName ?? "")).Trim(),
-                        CustomerCode = u == null ? "" : (u.Code ?? "")
-                    };
-
-                if (!string.IsNullOrWhiteSpace(state) && Enum.TryParse<ContractState>(state, true, out var st))
-                {
-                    q = q.Where(x => x.ContractState == st);
-                }
-
-                if (!string.IsNullOrWhiteSpace(name))
-                {
-                    var n = name.Trim().ToLower();
-                    q = q.Where(x => (x.CustomerFullName ?? "").ToLower().Contains(n) || (x.CustomerCode ?? "").ToLower().Contains(n));
-                }
-
-                if (!string.IsNullOrWhiteSpace(fromDate) && DateTime.TryParse(fromDate, out var fd))
-                {
-                    q = q.Where(x => x.EntryDate >= fd);
-                }
-                if (!string.IsNullOrWhiteSpace(toDate) && DateTime.TryParse(toDate, out var td))
-                {
-                    var tdEnd = td.Date.AddDays(1).AddTicks(-1);
-                    q = q.Where(x => x.EntryDate <= tdEnd);
-                }
-
-                var rows = await q.OrderByDescending(x => x.EntryDate).ThenBy(x => x.Id).Take(50000).ToListAsync();
+                        x.C.Id,
+                        x.C.EntryDate,
+                        x.C.ContractState,
+                        x.C.Amount,
+                        x.C.AmtMatched,
+                        CustomerFullName = x.U == null ? "" : ((x.U.FirstName ?? "") + " " + (x.U.LastName ?? "")).Trim()
+                    })
+                    .ToListAsync();
 
                 static string CsvEscape(string? s)
                 {

@@ -346,7 +346,7 @@ Manager or Administrator only (403 for other roles). Managers cannot assign the 
 ### Contracts (`/api/contracts`)
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
-| GET | `/api/contracts` | List contracts (paginated, filterable) | Yes |
+| GET | `/api/contracts` | List contracts (paginated): staff (Worker, Manager, Administrator) see every contract, everyone else only their own. Filters: `contractId` (exact contract ID; anything but a positive whole number returns 400), `state` (a state name such as `WrittenOff`, its label such as "Written Off" in any capitalization, or its lookup ID; anything else returns 400), `name`, `fromDate`, `toDate` (a date that cannot be read returns 400); every populated filter must match (a contract ID does not bypass the others). `sortBy` (+ `sortDir`): `id`, `allocationStatus` (not fully allocated first), `customerFullName`, `amount`, `contractState` (workflow order, the lookup ID, like the status columns of the other grids), `entryDate`, `deliveredDate`, `writtenOffDate`, `rejectedDate`, `cancelledDate`, `refundedDate`; sorted in the database before paging, ties by contract ID, contracts without the date (1900-01-01) last | Yes |
 | GET | `/api/contracts/{id}` | Get contract details | Yes |
 | GET | `/api/contracts/{id}/items` | Get contract line items | Yes |
 | PUT | `/api/contracts/{id}/items/{detId}` | Update contract item | Yes |
@@ -355,7 +355,7 @@ Manager or Administrator only (403 for other roles). Managers cannot assign the 
 | POST | `/api/contracts/{id}/submit-payment` | Submit with online payment | Yes |
 | POST | `/api/contracts/{id}/cancel` | Cancel contract | Yes |
 | POST | `/api/contracts/{id}/state` | Change contract state | Yes |
-| GET | `/api/contracts/export` | Export contracts to CSV | Yes |
+| GET | `/api/contracts/export` | Export contracts to CSV: the contracts the grid lists for the same user and filters (incl. `contractId`, state labels such as "Written Off", no deleted or inactive contracts; invalid filters return 400 like the grid) | Yes |
 
 ### Contract Items Workflow (`/api/contracts/items`)
 | Method | Endpoint | Description | Auth |
@@ -463,6 +463,8 @@ Staff only (Worker/Manager/Admin); other users get 403.
 | POST | `/api/notes/{id}/deactivate` | Deactivate note | Yes |
 
 ### Approval Rules (`/api/approval-rules`)
+Managers and Administrators only; other users get 403 (the menu hides the page from them too).
+
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
 | GET | `/api/approval-rules` | List approval rules | Yes |
@@ -484,6 +486,8 @@ Staff only (Worker/Manager/Admin); other users get 403.
 | GET | `/api/reports/eom/preview` | Preview EOM report data | Yes |
 
 ### Scheduler Processes (`/api/processes`)
+Managers and Administrators only; other users get 403 (the menu hides the page from them too).
+
 | Method | Endpoint | Description | Auth |
 |--------|----------|-------------|------|
 | GET | `/api/processes` | List scheduler processes | Yes |
@@ -552,8 +556,8 @@ Staff only (Worker/Manager/Admin); other users get 403.
 | `tasks.html` | `/tasks` | ✅ Task/approval workflow | Any signed-in |
 | `eventlog.html` | `/eventlog` | 📊 System event audit log | Manager+ |
 | `processlog.html` | `/processlog` | 🕒 System process log | Manager+ |
-| `processes.html` | `/processes` | ⚙️ Scheduler processes | Worker+ |
-| `approvalrules.html` | `/approvalrules` | 📋 Approval rules config | Worker+ |
+| `processes.html` | `/processes` | ⚙️ Scheduler processes | Manager+ |
+| `approvalrules.html` | `/approvalrules` | 📋 Approval rules config | Manager+ |
 | `changestore.html` | `/changestore` | 🏪 Store information editor | Manager+ |
 
 ### Payment Pages
@@ -634,8 +638,8 @@ Protected HTML pages are checked on the server (`Infrastructure/PageAccessGuard.
 
 | Pages | Allowed roles |
 |-------|---------------|
-| contracts, approvalrules, processes, products, product-details, notes | Worker, Manager, Admin |
-| users, eventlog, changestore, processlog | Manager, Admin |
+| contracts, products, product-details, notes | Worker, Manager, Admin |
+| users, eventlog, changestore, processlog, approvalrules, processes | Manager, Admin |
 | contractshistory, contractshistory-details | Customer |
 | contract-details, profile, tasks | Any signed-in user |
 
@@ -655,7 +659,8 @@ Protected HTML pages are checked on the server (`Infrastructure/PageAccessGuard.
 
 ### Authorization Checks
 ```csharp
-UserContextHelper.CanManageProducts(HttpContext) // Manager or Admin only
+UserContextHelper.CanManageProducts(HttpContext) // Worker, Manager or Admin (same as IsStaff)
+UserContextHelper.IsManagerOrAdmin(HttpContext)  // Manager or Admin only
 UserContextHelper.IsAdministrator(HttpContext)   // Admin only
 UserContextHelper.GetCurrentUserId(HttpContext)  // Current user ID
 ```
@@ -874,9 +879,15 @@ Location: `Tests/OnlineContract.Tests.csproj`
 | `SchemaMappingTests.cs` | EF model vs `Database/schema.sql` (columns, text lengths) |
 | `TaskEditRightsAndRefundApprovalTests.cs` | Task edit rights, refund approval rollback |
 | `ContractsExportAndProcessLogTests.cs` | Contract export by role, CSV formula guard, Process Log paging |
+| `ApprovalRulesAndProcessesAccessTests.cs` | Approval Rules and Processes pages and APIs: Manager/Admin only (Worker, Customer, anonymous denied, no side effects); the pages are sent with `Cache-Control: no-store` |
+| `ProcessLogApiTests.cs` | Process Log API: access, filters, cancel, status text from the TaskStatus lookup |
+| `ContractIdFilterTests.cs` | Validation of the Contracts grid Contract ID filter |
+| `ContractsGridApiTests.cs` | Contracts grid API: Contract ID filter, who sees which contracts in the grid and the export (every role, unusual claims, anonymous), invalid State and dates rejected, Refunded Date, date column sorting (NULL and 1900-01-01 dates) |
 | `SqlServer/DraftPurgeSqlServerTests.cs` | Real SQL Server: schema/seed scripts, purge, manual run, scheduler, item workflow function |
-| `Tests/js/shared.test.mjs` | `shared.js` in jsdom (auth user id, store details payload) |
-| `Tests/js/pages.test.mjs` | Pages in jsdom: popups close and grids refresh on OK/Save, errors keep popups open, user content rendered as text |
+| `SqlServer/ContractsGridSqlServerTests.cs` | Real SQL Server: sorting of every Contracts column before paging (allocation status, name collation, contract state in workflow order), Refunded Date from `refunded_dt`, every filter value sent as a parameter, Contract ID filter combined with the other filters (AND), State labels from `lookup_set`, export = all grid pages for the same user and filters |
+| `SqlServer/ProcessLogSqlServerTests.cs` | Real SQL Server: Process Log status from `task.status` and its text from `lookup_set` |
+| `Tests/js/shared.test.mjs` | `shared.js` in jsdom (auth user id, store details payload, menu entries by role, Enter-to-search helper) |
+| `Tests/js/pages.test.mjs` | Pages in jsdom: popups close and grids refresh on OK/Save, errors keep popups open, user content rendered as text, Process Log status column and search on opening, Enter in every search filter, Contracts ID filter/sorting/Refunded Date |
 
 ### Test Infrastructure
 | Class | Purpose |
@@ -884,7 +895,7 @@ Location: `Tests/OnlineContract.Tests.csproj`
 | `WebAppFactory.cs` | Test application factory |
 | `TestDataSeeder.cs` | Test data setup |
 | `TestUsers.cs` | Creates isolated users (the SQLite test database is shared between test classes) |
-| `SqlServer/SqlServerTestDatabase.cs` | Creates a temporary database from `schema.sql` + `seed.sql` (run like `sqlcmd` without `-I`) and drops it afterwards; `[SqlServerFact]` tests are skipped when SQL Server is not reachable (default `localhost`, Windows auth; override with `ONLINECONTRACT_TEST_SQLSERVER`); with `ONLINECONTRACT_REQUIRE_SQLSERVER=true` (CI) they are never skipped and fail when SQL Server is unavailable |
+| `SqlServer/SqlServerTestDatabase.cs` | Creates a temporary database from `schema.sql` + `seed.sql` (run like `sqlcmd` without `-I`) and drops it afterwards; `[SqlServerFact]`/`[SqlServerTheory]` tests are skipped when SQL Server is not reachable (default `localhost`, Windows auth; override with `ONLINECONTRACT_TEST_SQLSERVER`); with `ONLINECONTRACT_REQUIRE_SQLSERVER=true` (CI) they are never skipped and fail when SQL Server is unavailable |
 
 ### Running Tests
 ```bash

@@ -10,6 +10,7 @@
   let items = [];
   let sortBy = '', sortDir = '';
 
+  const txtContractId = document.getElementById("txtContractId");
   const ddlState = document.getElementById("ddlState");
   const txtName = document.getElementById("txtName");
   const dtFrom = document.getElementById("dtFrom");
@@ -76,14 +77,25 @@
     if (exportBtn) exportBtn.disabled = false;
   }
 
+  // Contract ID filter: empty means no restriction; otherwise a whole number from 1 to 2147483647 (contract_id is an int).
+  // Invalid input is reported instead of being dropped, which would silently search all contracts.
+  const CONTRACT_ID_INVALID = 'Contract ID must be a positive whole number.';
+  function readContractId() {
+    const value = (txtContractId?.value || '').trim();
+    const valid = !value || (/^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 2147483647);
+    return { value, valid };
+  }
+
   function buildQuery() {
     const qs = new URLSearchParams();
     qs.set("page", String(page));
     qs.set("pageSize", String(pageSize));
+    const cid = readContractId().value;
     const st = (ddlState?.value || "").trim();
     const nm = (txtName?.value || "").trim();
     const from = (dtFrom?.value || '').trim();
     const to = (dtTo?.value || '').trim();
+    if (cid) qs.set("contractId", cid);
     if (st) qs.set("state", st);
     if (nm) qs.set("name", nm);
     if (from) qs.set('fromDate', from);
@@ -95,10 +107,12 @@
 
   function buildExportQuery() {
     const qs = new URLSearchParams();
+    const cid = readContractId().value;
     const st = (ddlState?.value || "").trim();
     const nm = (txtName?.value || "").trim();
     const from = (dtFrom?.value || '').trim();
     const to = (dtTo?.value || '').trim();
+    if (cid) qs.set("contractId", cid);
     if (st) qs.set("state", st);
     if (nm) qs.set("name", nm);
     if (from) qs.set('fromDate', from);
@@ -109,6 +123,10 @@
 
   async function load() {
     try {
+      if (!readContractId().valid) {
+        try { showToast('warning', CONTRACT_ID_INVALID); } catch {}
+        return;
+      }
       // Validate date range like EventLog page: parse dates and show friendly warnings
       if (dtFrom && dtTo && dtFrom.value && dtTo.value) {
         const from = new Date(dtFrom.value);
@@ -204,7 +222,8 @@
         String(it.deliveredDate ?? ''),
         String(it.writtenOffDate ?? ''),
         String(it.rejectedDate ?? ''),
-        String(it.cancelledDate ?? '')
+        String(it.cancelledDate ?? ''),
+        String(it.refundedDate ?? '')
       ];
       cells.forEach((html, idx) => {
         const td = document.createElement("td");
@@ -221,11 +240,13 @@
       tbody.appendChild(tr);
     });
     try {
-      const keys = ['id','', 'customerFullName','amount','contractState','entryDate','','','',''];
+      // Server-side sort keys of the columns (every column is sortable)
+      const keys = ['id', 'allocationStatus', 'customerFullName', 'amount', 'contractState', 'entryDate',
+        'deliveredDate', 'writtenOffDate', 'rejectedDate', 'cancelledDate', 'refundedDate'];
       document.querySelectorAll('#grid thead th').forEach((th, idx) => {
-        th.style.cursor = 'pointer';
-        const ex = th.querySelector('.sort-indicator'); if (ex) ex.remove();
         const key = keys[idx] || '';
+        th.style.cursor = key ? 'pointer' : '';
+        const ex = th.querySelector('.sort-indicator'); if (ex) ex.remove();
         const span = document.createElement('span'); span.className = 'sort-indicator ml-2';
         if (key && key === sortBy) { span.textContent = sortDir === 'desc' ? ' ▼' : ' ▲'; }
         th.appendChild(span);
@@ -278,6 +299,7 @@
     btnSearch?.addEventListener("click", (e) => { e.preventDefault(); page = 1; load(); });
     btnClear?.addEventListener("click", (e) => {
       e.preventDefault();
+      txtContractId && (txtContractId.value = "");
       ddlState && (ddlState.value = "");
       txtName && (txtName.value = "");
       if (dtFrom) dtFrom.value = todayString();
@@ -286,12 +308,8 @@
       load();
     });
 
-    [ddlState, txtName].forEach(el => {
-      if (el && !el._boundEnter) {
-        el._boundEnter = true;
-        el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); page = 1; load(); } });
-      }
-    });
+    // Enter in any filter (including the dates) runs the same search as the Search button
+    window.bindEnterToSearch?.(filtersSection, btnSearch);
 
     prevPage?.addEventListener("click", () => { if (page > 1) { page--; load(); } });
     nextPage?.addEventListener("click", () => {
@@ -473,6 +491,10 @@
       try {
         if (!items || items.length === 0) {
           try { showToast('warning', 'There is no data to export. Please run a search or adjust filters before exporting.'); } catch {}
+          return;
+        }
+        if (!readContractId().valid) {
+          try { showToast('warning', CONTRACT_ID_INVALID); } catch {}
           return;
         }
 

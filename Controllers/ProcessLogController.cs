@@ -21,6 +21,8 @@ namespace OnlineContract.Controllers
         private readonly AppDbContext _db;
         private readonly IHostEnvironment _env;
 
+        private const string TaskStatusSet = "TaskStatus";
+
         // Process-related task subjects that indicate scheduler/process runs
         private static readonly string[] ProcessSubjects = new[]
         {
@@ -114,13 +116,19 @@ namespace OnlineContract.Controllers
                 .Select(u => new { u.Id, u.Code })
                 .ToDictionaryAsync(u => u.Id, u => u.Code ?? "");
 
+            // Status labels come from the TaskStatus lookup set (dbo.task.status holds its lookup_set_id)
+            var statusIds = tasksPage.Select(t => t.Status).Distinct().ToList();
+            var statusNames = await _db.LookupSets.AsNoTracking()
+                .Where(l => l.SetName == TaskStatusSet && statusIds.Contains(l.LookupSetId))
+                .ToDictionaryAsync(l => l.LookupSetId, l => l.Value);
+
             var items = tasksPage.Select(t => new
             {
                 id = t.Id,
                 process = t.Subject,
                 description = t.Comments ?? "",
                 status = t.Status,
-                statusText = MapStatus(t.Status),
+                statusText = StatusText(statusNames.GetValueOrDefault(t.Status)),
                 initiatedBy = t.InitiatedByUserId == 2 ? "System" : (userCodes.TryGetValue(t.InitiatedByUserId, out var code) ? code : "Unknown"),
                 entryDate = ResponseHelper.FormatDateTime(t.InputDt)
             }).ToList();
@@ -129,23 +137,9 @@ namespace OnlineContract.Controllers
             return JsonResultHelper.StableJson(_env, new { items, totalPages, totalCount });
         }
 
-        private static string MapStatus(int status)
-        {
-            return status switch
-            {
-                30 => "Not Started",
-                31 => "Started",
-                32 => "Approved",
-                33 => "Rejected",
-                34 => "Cancelled",
-                35 => "Completed",
-                36 => "Failed",
-                37 => "Successful",
-                38 => "Warning",
-                39 => "Successful Nothing Processed",
-                _ => "Unknown"
-            };
-        }
+        // A status without a TaskStatus lookup value is shown as "Unknown", like dbo.fn_get_lookup_value
+        private static string StatusText(string? lookupValue) =>
+            string.IsNullOrWhiteSpace(lookupValue) ? "Unknown" : lookupValue;
 
         /// <summary>
         /// Cancels a running process task and updates the scheduler_process table.
@@ -181,7 +175,11 @@ namespace OnlineContract.Controllers
                 var startedId = (int)Helpers.TaskStatus.Started;
                 if (task.Status != startedId)
                 {
-                    return BadRequest(new { message = $"Task is not in Started status. Current status: {MapStatus(task.Status)}" });
+                    var currentStatus = await _db.LookupSets.AsNoTracking()
+                        .Where(l => l.SetName == TaskStatusSet && l.LookupSetId == task.Status)
+                        .Select(l => l.Value)
+                        .FirstOrDefaultAsync(ct);
+                    return BadRequest(new { message = $"Task is not in Started status. Current status: {StatusText(currentStatus)}" });
                 }
 
                 // Find the corresponding scheduler_process

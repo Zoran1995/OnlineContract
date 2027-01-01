@@ -23,7 +23,8 @@ namespace OnlineContract.Controllers
             _db = db; _env = env;
         }
 
-        private bool CanManageProducts() => Infrastructure.UserContextHelper.CanManageProducts(HttpContext);
+        // Approval Rules and Processes are restricted to Managers and Administrators (not Workers or Customers)
+        private bool IsManagerOrAdmin() => Infrastructure.UserContextHelper.IsManagerOrAdmin(HttpContext);
         private int CurrentUserId() => Infrastructure.UserContextHelper.GetCurrentUserId(HttpContext);
 
         [HttpGet]
@@ -31,7 +32,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var pageIndex = page < 1 ? 1 : page;
                 var size = pageSize <= 0 ? 10 : (pageSize > 200 ? 200 : pageSize);
                 var baseQuery = _db.ApprovalRules.AsNoTracking().Where(r => !r.IsDeleted);
@@ -55,7 +56,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var r = await _db.ApprovalRules.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
                 if (r == null) return JsonResultHelper.StableJson(_env, new { message = "Approval Rule not found." }, StatusCodes.Status404NotFound);
                 return JsonResultHelper.StableJson(_env, new {
@@ -82,7 +83,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var body = await Request.ReadFromJsonAsync<System.Collections.Generic.Dictionary<string, object?>>();
                 if (body == null) return JsonResultHelper.StableJson(_env, new { success = false, message = "Invalid request" }, StatusCodes.Status400BadRequest);
                 string getStr(string k) { return body.TryGetValue(k, out var v) ? v?.ToString() ?? string.Empty : string.Empty; }
@@ -128,7 +129,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var r = await _db.ApprovalRules.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
                 if (r == null) return JsonResultHelper.StableJson(_env, new { success = false, message = "Approval Rule not found." }, StatusCodes.Status404NotFound);
                 if (!stamp.HasValue || stamp.Value != r.Stamp) return JsonResultHelper.StableJson(_env, new { success = false, message = "The Approval Rule was changed by someone else. Please reload and try again." });
@@ -149,7 +150,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var r = await _db.ApprovalRules.FirstOrDefaultAsync(x => x.Id == id && !x.IsDeleted);
                 if (r == null) return JsonResultHelper.StableJson(_env, new { success = false, message = "Approval Rule not found." }, StatusCodes.Status404NotFound);
                 if (!stamp.HasValue || stamp.Value != r.Stamp) return JsonResultHelper.StableJson(_env, new { success = false, message = "The Approval Rule was changed by someone else. Please reload and try again." });
@@ -170,7 +171,7 @@ namespace OnlineContract.Controllers
         {
             try
             {
-                if (!CanManageProducts()) return StatusCode(StatusCodes.Status403Forbidden);
+                if (!IsManagerOrAdmin()) return StatusCode(StatusCodes.Status403Forbidden);
                 var r = await _db.ApprovalRules.FirstOrDefaultAsync(x => x.Id == id);
                 if (r == null) return JsonResultHelper.StableJson(_env, new { success = false, message = "Approval Rule not found." }, StatusCodes.Status404NotFound);
                 if (!stamp.HasValue || stamp.Value != r.Stamp) return JsonResultHelper.StableJson(_env, new { success = false, message = "The Approval Rule was changed by someone else. Please reload and try again." });

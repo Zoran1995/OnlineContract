@@ -28,8 +28,8 @@ namespace OnlineContract.Infrastructure
         {
             ["contracts.html"] = Staff,
             ["contract-details.html"] = AnyAuthenticated,
-            ["approvalrules.html"] = Staff,
-            ["processes.html"] = Staff,
+            ["approvalrules.html"] = ManagerOrAdmin,
+            ["processes.html"] = ManagerOrAdmin,
             ["products.html"] = Staff,
             ["product-details.html"] = Staff,
             ["notes.html"] = Staff,
